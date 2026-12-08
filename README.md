@@ -36,10 +36,35 @@ clicking it opens the panel.
 The local port matches the remote port. Ports below 1024 get 10000 added
 (80 → 10080). A local port already in use moves to the next free one.
 
+## iPhone and iPad
+
+Tern on iOS starts no processes, so it can't run ssh and nothing is
+forwarded there. Instead, the plugin's host half lists the ports listening
+on a Tern host you attach to, and opens them through Tern's own connection:
+
+1. Install Ports on the host whose ports you want (the machine running
+   `tern remote serve`), as above.
+2. On the phone, open **New Listening ports block** from the palette while a
+   session of that host is shown. With Ports also copied into the phone's
+   plugins folder (Files › On My iPhone › Tern › Plugins), **Show listening
+   ports** opens the same block.
+3. Tap **Open** on a port. It opens `http://localhost:<port>` in a Tern
+   browser block on that host, which loads the host's `localhost` over the
+   link, WebSockets included.
+
+Only HTTP pages open this way, and only in a Tern browser block: with
+Settings › General › Links › Open web links in set to the default browser,
+Safari asks the phone's own `localhost`. A server listening on one non-loopback
+address opens at that address, which the phone must reach itself. The block
+rescans every 10 s; it works the same from a desktop window attached to the
+host.
+
 ## How it works
 
-The plugin has only a window half, which runs on this machine. A host half
-would run wherever the panes run, and that can be the remote itself.
+The window half runs on this machine and makes the forwards with ssh. The
+host half runs wherever the panes run, the remote itself included, and only
+lists that machine's ports in the Listening ports block (see
+[iPhone and iPad](#iphone-and-ipad)).
 
 - **macOS/Linux: one connection per host.** Each host has one OpenSSH control master
   (`ssh -M -f -N`) on a socket in `$XDG_RUNTIME_DIR` or `$TMPDIR`. Forwards
@@ -58,9 +83,10 @@ would run wherever the panes run, and that can be the remote itself.
   socket, reads local listeners with `netstat` and `tasklist`, and stops
   tunnels with `taskkill`. Keys or an ssh agent are required: an interactive
   password login cannot authenticate subsequent forwarding processes.
-- **Listening ports.** The command runs over SSH in the remote's login shell:
-  - macOS, Linux and BSD: an `sh` script using `ss -ltnpH`, else `lsof`,
-    else `netstat`.
+- **Listening ports.** The command runs over SSH in the remote's login shell
+  (the Listening ports block runs the same one on its own machine):
+  - macOS, Linux and BSD: an `sh` script using `ss -ltnpH`, else `lsof`
+    (not BusyBox's, which ignores the options, as on Alpine), else `netstat`.
   - Windows (OpenSSH Server with cmd or PowerShell): `netstat -ano` for the
     ports and `tasklist` for the program names. It runs when the `sh` script
     gets no answer, and the plugin remembers which one worked for each host.

@@ -21,6 +21,9 @@
 --
 -- All of it runs here, not in the host half: the window half runs on this
 -- machine, the host half wherever the panes run (possibly the remote itself).
+-- Tern on iOS starts no processes, so there this half only opens the host
+-- half's `listening` block (host.luau), which lists the ports of the
+-- session's host and opens them through Tern's link instead of forwarding.
 
 local ssh = require("./lib/ssh")
 
@@ -1581,6 +1584,26 @@ end
 -- for "Tern".
 local function open_port(cx: WindowCx, lport: number)
 	cx:open("http://localhost:" .. lport)
+end
+
+-- The current session's host's listening ports, in the host half's block on
+-- that host. new_block answers nil when Ports isn't ready there.
+local function show_host_ports(cx: WindowCx)
+	if cx:new_block(tern.plugin.id .. ".listening", {}, "beside") == nil then
+		cx:toast("error", "Ports isn't installed on this session's host", "On the host: tern plugin install github.com/f81/tern-remote-ports")
+	end
+end
+
+if tern.runtime.os == "ios" then
+	-- No processes on iOS: no ssh, no lsof, so no forwards, ticking or status
+	-- line. The one command opens the host's block instead.
+	tern.command({
+		id = "show",
+		title = "Show listening ports",
+		icon = "swap",
+		run = show_host_ports,
+	})
+	return
 end
 
 -- The green forwarded-port buttons; scoped by the table's data-role.
