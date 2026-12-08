@@ -4,6 +4,13 @@ name = "Ports"
 version = "0.1.4"
 description = "Forward ports from ssh hosts to localhost: pick a listening port, open it, stop it, from the palette, a panel and the status line."
 icon = "swap"
-# Window half only: forwards are made by ssh on this machine, which the
-# window half runs on; a host half would run wherever the panes do.
+# The window half makes the forwards with ssh on this machine, which it runs
+# on. The host half runs wherever the panes do and lists that machine's
+# listening ports in a block, for windows that can't run ssh (iOS).
 window = "window.luau"
+host = "host.luau"
+
+[[blocks]]
+id = "listening"
+title = "Listening ports"
+icon = "swap"
