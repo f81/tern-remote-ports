@@ -8,16 +8,17 @@
 -- own `ssh -N -L` process ("direct" mode, `ssh.MULTIPLEX` false) and a host
 -- counts as connected once ssh logs in to it without prompts.
 --
--- The forwards the user asked for live in `tern.kv` (shared by every
--- window); what is actually up is read back every TICK_MS from ssh
--- (`-O check`) and this machine's listening sockets (lsof, or netstat on
--- Windows). A forward whose host is connected but whose port isn't held
--- (after a reconnect) is started again; a duplicate fails to bind and goes
--- away, so two windows doing it at once is harmless. A forward to the host
--- itself stops once nothing has listened on its remote port for
--- IDLE_STOP_S (see retire_idle). A host carrying forwards reconnects on its
--- own when it is down, without prompts and backing off (see
--- auto_reconnect); other connections start on a user action.
+-- The forwards the user asked for live as small per-record files in the
+-- plugin's data directory (shared by every window); what is actually up is
+-- read back every TICK_MS from ssh (`-O check`) and this machine's listening
+-- sockets (`ss` or lsof on Linux, lsof on macOS, netstat on Windows). A
+-- forward whose host is connected but whose port isn't held (after a
+-- reconnect) is started again; a duplicate fails to bind and goes away, so
+-- two windows doing it at once is harmless. A forward to the host itself
+-- stops once nothing has listened on its remote port for IDLE_STOP_S (see
+-- retire_idle). A host carrying forwards reconnects on its own when it is
+-- down, without prompts and backing off (see auto_reconnect); other
+-- connections start on a user action.
 --
 -- All of it runs here, not in the host half: the window half runs on this
 -- machine, the host half wherever the panes run (possibly the remote itself).
@@ -40,11 +41,6 @@ local SCAN_EVERY_MS = 30000
 -- How long "Connect in a terminal" waits for the master to come up.
 local TERMINAL_WAIT_MS = 180000
 
-local KV_FORWARDS = "forwards" -- { Forward }: what the user asked for
-local KV_HOSTS = "hosts" -- { string }: hosts shown in the panel (connected through Ports)
-local KV_RECENT = "recent" -- { string }: hosts picked lately, newest first
-local KV_RECONNECT = "reconnect" -- { [string]: Retry }: auto-reconnect schedule by host
-local KV_IDLE = "idle" -- { [string]: number }: when a forward's remote port went quiet, by forward key
 local RECENT_MAX = 8
 -- Auto-reconnect: the wait after a host's nth try, in seconds; the last repeats.
 local RETRY_S = { 10, 30, 60, 120, 300 }
@@ -87,12 +83,12 @@ local fwd_state: { [string]: FwdState } = {}
 local fwd_error: { [string]: string } = {}
 local scans: { [string]: Scan } = {}
 -- Port → pids listening on it here, and those pids' program names; nil when
--- lsof isn't available.
+-- no local listener tool is available.
 local local_ports: ssh.LocalPorts? = nil
 local local_names: { [number]: string } = {}
 -- Direct mode: forward processes this VM started, by forward key. `settled`
 -- once the start reported back; `stopping` when we end it on purpose.
-type Tunnel = { settled: boolean, stopping: boolean }
+type Tunnel = { settled: boolean, stopping: boolean, pids: { number }? }
 local tunnels: { [string]: Tunnel } = {}
 -- Callbacks waiting on a host being connected, by host.
 local starting: { [string]: { (ok: boolean, err: string?, cx: WindowCx) -> () } } = {}
@@ -101,91 +97,214 @@ type Identity = { user: string, addr: string, keys: { string } }
 local identities: { [string]: Identity | false } = {}
 -- Hosts being dropped as another stored host's alias.
 local merging: { [string]: boolean } = {}
--- Forwards whose remote end is being reached for (retire_idle), and ones
--- that answered while a scan listed nothing on their port: the scan can't
--- see them (lsof run as the user misses other users' programs).
+-- Forwards whose remote end is being reached for (retire_idle).
 local reaching: { [string]: boolean } = {}
-local unseen: { [string]: boolean } = {}
 local reconciling = false
 local reconcile_started = 0
 
 ---------------------------------------------------------------------------
 -- Stored state
+--
+-- One small file per forward, host, retry, idle clock and Windows tunnel.
+-- A single shared JSON array in kv.json lost entries when two windows added
+-- or updated different items at the same time; separate files cannot
+-- overwrite each other. Reads still scan the little directories, and the
+-- old kv.json tables are migrated once.
+
+local STATE_DIR = tern.plugin.data .. "/state"
+local STATE_KINDS = { "forwards", "hosts", "recent", "retries", "idle", "tunnels", "connects", "stopping" }
 
 local function key_of(f: Forward): string
 	return f.host .. "|" .. tostring(f.lport)
 end
 
-local function list_of(key: string): { any }
-	local ok, v = pcall(tern.kv.get, key)
-	return if ok and type(v) == "table" then v else {}
+local function fnv(s: string, seed: number): string
+	local h = seed
+	for i = 1, #s do
+		h = bit32.bxor(h, string.byte(s, i))
+		h = (bit32.lshift(h, 24) + h * 403) % 4294967296
+	end
+	return string.format("%08x", h)
 end
 
-local function store(key: string, list: { any })
-	tern.kv.set(key, if #list == 0 then nil else tern.json.array(list))
+local function hash_key(s: string): string
+	return fnv(s, 2166136261) .. fnv(s, 3735928559)
 end
 
-local function forwards(): { Forward }
-	local out: { Forward } = {}
-	for _, f in list_of(KV_FORWARDS) do
-		if type(f) == "table" and type(f.host) == "string" and ssh.valid_port(f.lport) and ssh.valid_port(f.rport) then
-			table.insert(out, { host = f.host, lport = f.lport, rhost = tostring(f.rhost or "127.0.0.1"), rport = f.rport })
+local function ensure_dir(path: string): boolean
+	local ok, exists = pcall(tern.fs.exists, path)
+	if ok and exists then
+		return true
+	end
+	local mok = pcall(tern.fs.mkdir, path)
+	if mok then
+		return true
+	end
+	local ok2, exists2 = pcall(tern.fs.exists, path)
+	return ok2 and exists2
+end
+
+local state_ready = false
+local function prepare_state()
+	if state_ready then
+		return
+	end
+	if ensure_dir(STATE_DIR) then
+		local all = true
+		for _, kind in STATE_KINDS do
+			all = ensure_dir(STATE_DIR .. "/" .. kind) and all
+		end
+		state_ready = all
+	end
+end
+
+local function state_path(kind: string, key: string): string
+	return STATE_DIR .. "/" .. kind .. "/" .. hash_key(key) .. ".json"
+end
+
+local function read_json(path: string): any
+	local ok, text = pcall(tern.fs.read, path, 65536)
+	if not ok or type(text) ~= "string" then
+		return nil
+	end
+	local dok, value = pcall(tern.json.decode, text)
+	if dok then
+		return value
+	end
+	return nil
+end
+
+local function write_json(path: string, value: any)
+	prepare_state()
+	pcall(tern.fs.write, path, tern.json.encode(value))
+end
+
+local function remove_state(kind: string, key: string)
+	pcall(tern.fs.remove, state_path(kind, key))
+end
+
+local function list_json(kind: string): { any }
+	prepare_state()
+	local dir = STATE_DIR .. "/" .. kind
+	local ok, names = pcall(tern.fs.list, dir)
+	if not ok or type(names) ~= "table" then
+		return {}
+	end
+	local out = {}
+	for _, name in names do
+		if string.sub(name, -5) == ".json" then
+			local v = read_json(dir .. "/" .. name)
+			if v ~= nil then
+				table.insert(out, v)
+			end
 		end
 	end
 	return out
 end
 
-local function set_forwards(list: { Forward })
-	store(KV_FORWARDS, list)
+local function forwards(): { Forward }
+	local out: { Forward } = {}
+	for _, f in list_json("forwards") do
+		if type(f) == "table"
+			and type(f.host) == "string"
+			and ssh.valid_host(f.host)
+			and ssh.valid_port(f.lport)
+			and ssh.valid_port(f.rport) then
+			local rhost = if type(f.rhost) == "string" and f.rhost ~= "" then f.rhost else "127.0.0.1"
+			table.insert(out, { host = f.host, lport = f.lport, rhost = rhost, rport = f.rport })
+		end
+	end
+	table.sort(out, function(a, b)
+		if a.host == b.host then
+			return a.lport < b.lport
+		end
+		return a.host < b.host
+	end)
+	return out
 end
 
-local function strings(key: string): { string }
+local function save_forward(f: Forward)
+	write_json(state_path("forwards", key_of(f)), { host = f.host, lport = f.lport, rhost = f.rhost, rport = f.rport })
+end
+
+local function delete_forward_state(k: string)
+	remove_state("forwards", k)
+	remove_state("idle", k)
+	remove_state("tunnels", k)
+	remove_state("stopping", k)
+	fwd_state[k] = nil
+	fwd_error[k] = nil
+end
+
+local function set_stopping(k: string)
+	write_json(state_path("stopping", k), { key = k })
+end
+
+local function clear_stopping(k: string)
+	remove_state("stopping", k)
+end
+
+local function is_stopping(k: string): boolean
+	return read_json(state_path("stopping", k)) ~= nil
+end
+
+local function stored_hosts(): { string }
 	local out = {}
-	for _, s in list_of(key) do
-		if type(s) == "string" and ssh.valid_host(s) then
-			table.insert(out, s)
+	local seen: { [string]: boolean } = {}
+	for _, v in list_json("hosts") do
+		if type(v) == "table" and type(v.host) == "string" and ssh.valid_host(v.host) and not seen[v.host] then
+			seen[v.host] = true
+			table.insert(out, v.host)
+		end
+	end
+	table.sort(out)
+	return out
+end
+
+local function recent_hosts(): { string }
+	local items = {}
+	for _, v in list_json("recent") do
+		if type(v) == "table" and type(v.host) == "string" and ssh.valid_host(v.host) and type(v.at) == "number" then
+			table.insert(items, { host = v.host, at = v.at })
+		end
+	end
+	table.sort(items, function(a, b)
+		return a.at > b.at
+	end)
+	local out = {}
+	local seen: { [string]: boolean } = {}
+	for _, item in items do
+		if not seen[item.host] and #out < RECENT_MAX then
+			seen[item.host] = true
+			table.insert(out, item.host)
 		end
 	end
 	return out
 end
 
 local function remember_host(host: string)
-	local hosts = strings(KV_HOSTS)
-	if not table.find(hosts, host) then
-		table.insert(hosts, host)
-		store(KV_HOSTS, hosts)
+	if not ssh.valid_host(host) then
+		return
 	end
-	local recent = { host }
-	for _, h in strings(KV_RECENT) do
-		if h ~= host and #recent < RECENT_MAX then
-			table.insert(recent, h)
-		end
-	end
-	store(KV_RECENT, recent)
+	write_json(state_path("hosts", host), { host = host })
+	write_json(state_path("recent", host), { host = host, at = tern.now() })
 end
 
 local function forget_host(host: string)
-	local hosts = {}
-	for _, h in strings(KV_HOSTS) do
-		if h ~= host then
-			table.insert(hosts, h)
-		end
-	end
-	store(KV_HOSTS, hosts)
-	local kept = {}
+	remove_state("hosts", host)
+	remove_state("retries", host)
 	for _, f in forwards() do
-		if f.host ~= host then
-			table.insert(kept, f)
+		if f.host == host then
+			delete_forward_state(key_of(f))
 		end
 	end
-	set_forwards(kept)
 	host_state[host] = nil
 	scans[host] = nil
 end
 
 -- Hosts the panel shows: connected through Ports, or carrying a forward.
 local function all_hosts(): { string }
-	local out = strings(KV_HOSTS)
+	local out = stored_hosts()
 	for _, f in forwards() do
 		if not table.find(out, f.host) then
 			table.insert(out, f.host)
@@ -206,26 +325,21 @@ end
 -- When each forward's remote port was first found with nothing listening
 -- (os.time seconds), by forward key; see retire_idle.
 local function idles(): { [string]: number }
-	local ok, v = pcall(tern.kv.get, KV_IDLE)
 	local out: { [string]: number } = {}
-	if ok and type(v) == "table" then
-		for k, t in v do
-			if type(k) == "string" and type(t) == "number" then
-				out[k] = t
-			end
+	for _, v in list_json("idle") do
+		if type(v) == "table" and type(v.key) == "string" and type(v.at) == "number" then
+			out[v.key] = v.at
 		end
 	end
 	return out
 end
 
-local function set_idles(all: { [string]: number })
-	tern.kv.set(KV_IDLE, if next(all) == nil then nil else all)
-end
-
 local function set_idle(k: string, t: number?)
-	local all = idles()
-	all[k] = t
-	set_idles(all)
+	if t == nil then
+		remove_state("idle", k)
+	else
+		write_json(state_path("idle", k), { key = k, at = t })
+	end
 end
 
 -- Auto-reconnect schedule, shared by every window: when a host's next try
@@ -238,31 +352,192 @@ type Retry = { at: number, tries: number, by: string?, stop: string? }
 local ME = string.format("%s %.3f", tostring({}), tern.now())
 
 local function retries(): { [string]: Retry }
-	local ok, v = pcall(tern.kv.get, KV_RECONNECT)
 	local out: { [string]: Retry } = {}
-	if ok and type(v) == "table" then
-		for host, r in v do
-			if type(host) == "string" and type(r) == "table" and type(r.at) == "number" and type(r.tries) == "number" then
-				out[host] = {
-					at = r.at,
-					tries = r.tries,
-					by = if type(r.by) == "string" then r.by else nil,
-					stop = if type(r.stop) == "string" then r.stop else nil,
-				}
-			end
+	for _, v in list_json("retries") do
+		if type(v) == "table"
+			and type(v.host) == "string"
+			and type(v.at) == "number"
+			and type(v.tries) == "number" then
+			out[v.host] = {
+				at = v.at,
+				tries = v.tries,
+				by = if type(v.by) == "string" then v.by else nil,
+				stop = if type(v.stop) == "string" then v.stop else nil,
+			}
 		end
 	end
 	return out
 end
 
 local function set_retry(host: string, r: Retry?)
-	local all = retries()
-	if all[host] == nil and r == nil then
+	if r == nil then
+		remove_state("retries", host)
+	else
+		write_json(state_path("retries", host), {
+			host = host,
+			at = r.at,
+			tries = r.tries,
+			by = r.by,
+			stop = r.stop,
+		})
+	end
+end
+
+-- Direct mode: pids of the ssh processes this plugin started for a forward.
+local function tunnel_pids(k: string): { number }
+	local out: { number } = {}
+	local v = read_json(state_path("tunnels", k))
+	if type(v) == "table" and type(v.pids) == "table" then
+		for _, pid in v.pids do
+			if type(pid) == "number" then
+				table.insert(out, pid)
+			end
+		end
+	end
+	return out
+end
+
+local function set_tunnel_pids(k: string, pids: { number }?)
+	if pids == nil or #pids == 0 then
+		remove_state("tunnels", k)
+	else
+		write_json(state_path("tunnels", k), { key = k, pids = pids })
+	end
+end
+
+-- Cross-window claim before deleting a stale control socket or starting a
+-- master: write our token, wait a moment, read it back. The last writer wins
+-- and the loser waits for its master instead of deleting the socket.
+local function claim_connect(host: string, cb: (owned: boolean, token: string, cx: WindowCx) -> ())
+	local path = state_path("connects", host)
+	local existing = read_json(path)
+	if type(existing) == "table" and type(existing.at) == "number" and type(existing.by) == "string" then
+		if existing.by ~= ME and tern.now() - existing.at < 30000 then
+			tern.timer(0, function(cx: WindowCx?)
+				cb(false, "", cx :: WindowCx)
+			end)
+			return
+		end
+	end
+	local token = ME .. " " .. tostring(tern.now())
+	write_json(path, { host = host, by = token, at = tern.now() })
+	tern.timer(150, function(cx: WindowCx?)
+		local v = read_json(path)
+		if type(v) == "table" and v.by == token then
+			cb(true, token, cx :: WindowCx)
+		else
+			cb(false, "", cx :: WindowCx)
+		end
+	end)
+end
+
+local function release_connect(host: string, token: string)
+	local v = read_json(state_path("connects", host))
+	if type(v) == "table" and v.by == token then
+		remove_state("connects", host)
+	end
+end
+
+-- One-time copy of the old kv.json tables into the per-record files.
+local function migrate_legacy()
+	prepare_state()
+	if not state_ready then
 		return
 	end
-	all[host] = r
-	tern.kv.set(KV_RECONNECT, if next(all) == nil then nil else all)
+	local marker = STATE_DIR .. "/.migrated"
+	local mok, migrated = pcall(tern.fs.exists, marker)
+	if mok and migrated then
+		return
+	end
+	local function old(key: string): any
+		local ok, v = pcall(tern.kv.get, key)
+		return if ok then v else nil
+	end
+	local fwds = old("forwards")
+	if type(fwds) == "table" then
+		for _, f in fwds do
+			if type(f) == "table"
+				and type(f.host) == "string"
+				and ssh.valid_host(f.host)
+				and ssh.valid_port(f.lport)
+				and ssh.valid_port(f.rport) then
+				local ff: Forward = {
+					host = f.host,
+					lport = f.lport,
+					rhost = if type(f.rhost) == "string" then f.rhost else "127.0.0.1",
+					rport = f.rport,
+				}
+				local path = state_path("forwards", key_of(ff))
+				local eok, exists = pcall(tern.fs.exists, path)
+				if not (eok and exists) then
+					write_json(path, ff)
+				end
+			end
+		end
+	end
+	local hosts = old("hosts")
+	if type(hosts) == "table" then
+		for _, h in hosts do
+			if type(h) == "string" and ssh.valid_host(h) then
+				local path = state_path("hosts", h)
+				local eok, exists = pcall(tern.fs.exists, path)
+				if not (eok and exists) then
+					write_json(path, { host = h })
+				end
+			end
+		end
+	end
+	local recent = old("recent")
+	if type(recent) == "table" then
+		local now = tern.now()
+		for i, h in recent do
+			if type(h) == "string" and ssh.valid_host(h) then
+				local path = state_path("recent", h)
+				local eok, exists = pcall(tern.fs.exists, path)
+				if not (eok and exists) then
+					write_json(path, { host = h, at = now - i })
+				end
+			end
+		end
+	end
+	local old_retries = old("reconnect")
+	if type(old_retries) == "table" then
+		for host, r in old_retries do
+			if type(host) == "string" and type(r) == "table" and type(r.at) == "number" and type(r.tries) == "number" then
+				local path = state_path("retries", host)
+				local eok, exists = pcall(tern.fs.exists, path)
+				if not (eok and exists) then
+					write_json(path, {
+						host = host,
+						at = r.at,
+						tries = r.tries,
+						by = r.by,
+						stop = r.stop,
+					})
+				end
+			end
+		end
+	end
+	local old_idles = old("idle")
+	if type(old_idles) == "table" then
+		for k, t in old_idles do
+			if type(k) == "string" and type(t) == "number" then
+				local path = state_path("idle", k)
+				local eok, exists = pcall(tern.fs.exists, path)
+				if not (eok and exists) then
+					write_json(path, { key = k, at = t })
+				end
+			end
+		end
+	end
+	local wrote = pcall(tern.fs.write, marker, "1")
+	if wrote then
+		for _, key in { "forwards", "hosts", "recent", "reconnect", "idle" } do
+			pcall(tern.kv.set, key, nil)
+		end
+	end
 end
+
 
 -- A user's connection to host: tries start over, and wait secs while it runs.
 local function hold_retries(host: string, secs: number)
@@ -305,16 +580,24 @@ local function run(argv: { string }, timeout_ms: number, cb: (res: Result, cx: W
 end
 
 local function refresh_local(cb: (cx: WindowCx) -> ())
-	run(ssh.LOCAL_LISTENERS, 5000, function(res, cx)
-		-- lsof exits 1 when nothing listens; -1 means it isn't installed.
-		if res.status >= 0 then
-			local ports, names = ssh.parse_local(res.stdout)
-			local_ports, local_names = ports, names
-		else
-			local_ports, local_names = nil, {}
-		end
-		cb(cx)
-	end)
+	local scans = ssh.LOCAL_SCANS
+	local function attempt(i: number)
+		run(scans[i], 5000, function(res, cx)
+			-- A command that ran exits 0 or 1 (nothing listening); -1 means it
+			-- wasn't installed or timed out, so try the next tool.
+			if res.status >= 0 then
+				local ports, names = ssh.parse_local(res.stdout)
+				local_ports, local_names = ports, names
+				cb(cx)
+			elseif scans[i + 1] then
+				attempt(i + 1)
+			else
+				local_ports, local_names = nil, {}
+				cb(cx)
+			end
+		end)
+	end
+	attempt(1)
 end
 
 -- Direct mode: pids of ssh processes holding lport here.
@@ -382,8 +665,8 @@ local function status_of(f: Forward, idle: { [string]: number }): ({ text: strin
 	return FWD_STATUS[s], fwd_error[k]
 end
 
-local function forward_of(host: string, rhost: string, rport: number): Forward?
-	for _, f in forwards() do
+local function forward_of(host: string, rhost: string, rport: number, list: { Forward }?): Forward?
+	for _, f in (list or forwards()) do
 		if f.host == host and f.rhost == rhost and f.rport == rport then
 			return f
 		end
@@ -404,9 +687,9 @@ local function head_row(left: Node, right: { Node }): Node
 	})
 end
 
-local function forwards_table(list: { Forward }): Node
+local function forwards_table(list: { Forward }, idle: { [string]: number }?): Node
 	local rows = {}
-	local idle = idles()
+	idle = idle or idles()
 	for _, f in list do
 		local k = key_of(f)
 		local st, why = status_of(f, idle)
@@ -436,7 +719,7 @@ local function forwards_table(list: { Forward }): Node
 	return t
 end
 
-local function host_block(host: string): Node
+local function host_block(host: string, list: { Forward }, retry_map: { [string]: Retry }): Node
 	local st = host_state[host] or { state = "unknown" }
 	local meta, buttons
 	if st.state == "up" then
@@ -450,7 +733,7 @@ local function host_block(host: string): Node
 		buttons = { button("Connect", "connect:" .. host, { busy = true, size = "sm" }) }
 	elseif st.state == "down" then
 		local why = st.error or "not connected"
-		local r = retries()[host]
+		local r = retry_map[host]
 		if r and not r.stop then
 			local wait = r.at - os.time()
 			why ..= if wait > 0 then string.format(" · retrying in %d s", wait) else " · retrying"
@@ -473,7 +756,7 @@ local function host_block(host: string): Node
 		elseif scan.ports then
 			local rows = {}
 			for _, l in scan.ports do
-				local f = forward_of(host, l.target, l.port)
+				local f = forward_of(host, l.target, l.port, list)
 				table.insert(rows, {
 					id = host .. "|" .. l.port,
 					cells = {
@@ -508,6 +791,8 @@ end
 local function view(): Node
 	local list = forwards()
 	local hosts = all_hosts()
+	local idle = idles()
+	local retry_map = retries()
 	local up = 0
 	for _, f in list do
 		if fwd_state[key_of(f)] == "up" then
@@ -532,10 +817,10 @@ local function view(): Node
 		return tern.ui.node("col", { gap = "lg" }, children)
 	end
 	if #list > 0 then
-		table.insert(children, forwards_table(list))
+		table.insert(children, forwards_table(list, idle))
 	end
 	for _, host in hosts do
-		table.insert(children, host_block(host))
+		table.insert(children, host_block(host, list, retry_map))
 	end
 	-- 16px between the head row, the forwards and each host.
 	return tern.ui.node("col", { gap = "lg" }, children)
@@ -624,32 +909,60 @@ local function ensure_connected(host: string, cb: (ok: boolean, err: string?, cx
 		end
 		host_state[host] = { state = "connecting" }
 		render(cx)
-		-- No master answered, so a socket file left there is stale and would
-		-- make the new master give up multiplexing.
-		local sock = ssh.socket(host)
-		if tern.fs.exists(sock) then
-			pcall(tern.fs.remove, sock)
-		end
-		run(ssh.master(host), 25000, function(res2, cx2)
-			if res2.status ~= 0 then
-				local err = if res2.timed_out then "timed out connecting" else ssh.error_line(res2.stderr)
-				host_state[host] = { state = "down", error = err }
-				render(cx2)
-				finish_start(host, false, err, cx2)
+		claim_connect(host, function(owned, token, cx1)
+			if not owned then
+				local deadline = tern.now() + 20000
+				local function wait_master()
+					run(ssh.check(host), 5000, function(resw, cxw)
+						local p = ssh.master_pid(resw.stderr .. resw.stdout)
+						if p then
+							host_state[host] = { state = "up", pid = p }
+							finish_start(host, true, nil, cxw)
+						elseif tern.now() < deadline then
+							tern.timer(500, function(_cx: WindowCx?)
+								wait_master()
+							end)
+						else
+							local err = "another window is connecting"
+							host_state[host] = { state = "down", error = err }
+							render(cxw)
+							finish_start(host, false, err, cxw)
+						end
+					end)
+				end
+				wait_master()
 				return
 			end
-			remember_host(host)
-			run(ssh.check(host), 5000, function(res3, cx3)
-				local pid3 = ssh.master_pid(res3.stderr .. res3.stdout)
-				if pid3 then
-					host_state[host] = { state = "up", pid = pid3 }
-					finish_start(host, true, nil, cx3)
-				else
-					local err = ssh.error_line(res3.stderr)
+			-- We own the try: no other window is starting/deleting this socket.
+			-- No master answered, so a socket file left there is stale and would
+			-- make the new master give up multiplexing.
+			local sock = ssh.socket(host)
+			if tern.fs.exists(sock) then
+				pcall(tern.fs.remove, sock)
+			end
+			run(ssh.master(host), 25000, function(res2, cx2)
+				if res2.status ~= 0 then
+					release_connect(host, token)
+					local err = if res2.timed_out then "timed out connecting" else ssh.error_line(res2.stderr)
 					host_state[host] = { state = "down", error = err }
-					finish_start(host, false, err, cx3)
+					render(cx2)
+					finish_start(host, false, err, cx2)
+					return
 				end
-				render(cx3)
+				remember_host(host)
+				run(ssh.check(host), 5000, function(res3, cx3)
+					release_connect(host, token)
+					local pid3 = ssh.master_pid(res3.stderr .. res3.stdout)
+					if pid3 then
+						host_state[host] = { state = "up", pid = pid3 }
+						finish_start(host, true, nil, cx3)
+					else
+						local err = ssh.error_line(res3.stderr)
+						host_state[host] = { state = "down", error = err }
+						finish_start(host, false, err, cx3)
+					end
+					render(cx3)
+				end)
 			end)
 		end)
 	end)
@@ -783,11 +1096,11 @@ local function candidates(rport: number): { number }
 	return out
 end
 
-local function taken(port: number): boolean
+local function taken(port: number, list: { Forward }?): boolean
 	if local_ports and local_ports[port] then
 		return true
 	end
-	for _, f in forwards() do
+	for _, f in (list or forwards()) do
 		if f.lport == port then
 			return true
 		end
@@ -804,16 +1117,26 @@ local function find_forward(k: string): Forward?
 	return nil
 end
 
--- Direct mode: starts f's ssh process; cb(true) once ssh holds its port
--- here, cb(false, err) if it exits first. A later exit (the link died)
--- marks the forward and its host down, unless we ended it on purpose.
+-- Direct mode: starts f's ssh process; cb(true) once its new ssh process
+-- holds the port here, cb(false, err) if it exits first. A later exit (the
+-- link died) marks the forward and its host down, unless we ended it on
+-- purpose. The pids we actually started are persisted so Stop/Disconnect
+-- only ever kills those, never the user's own ssh on the same port.
 local function start_tunnel(f: Forward, cb: (ok: boolean, err: string?, cx: WindowCx) -> ())
 	local k = key_of(f)
 	local t: Tunnel = { settled = false, stopping = false }
 	tunnels[k] = t
+	local before: { [number]: boolean } = {}
+	for _, pid in ssh_holders(f.lport) do
+		before[pid] = true
+	end
 	run(ssh.tunnel(f), 0, function(res, cx)
-		if tunnels[k] == t then
+		local current = tunnels[k] == t
+		if current then
 			tunnels[k] = nil
+			if t.pids then
+				set_tunnel_pids(k, nil)
+			end
 		end
 		local err = if string.find(res.stderr, "%S") then ssh.error_line(res.stderr) else "SSH tunnel exited; reconnect to restore forwarding"
 		if not t.settled then
@@ -828,7 +1151,7 @@ local function start_tunnel(f: Forward, cb: (ok: boolean, err: string?, cx: Wind
 	end)
 	local deadline = tern.now() + TUNNEL_WAIT_MS
 	local function poll()
-		tern.timer(500, function(_cx: WindowCx?)
+		tern.timer(1500, function(_cx: WindowCx?)
 			if t.settled then
 				return
 			end
@@ -836,8 +1159,16 @@ local function start_tunnel(f: Forward, cb: (ok: boolean, err: string?, cx: Wind
 				if t.settled then
 					return
 				end
-				if #ssh_holders(f.lport) > 0 then
+				local fresh: { number } = {}
+				for _, pid in ssh_holders(f.lport) do
+					if not before[pid] then
+						table.insert(fresh, pid)
+					end
+				end
+				if #fresh > 0 then
 					t.settled = true
+					t.pids = fresh
+					set_tunnel_pids(k, fresh)
 					cb(true, nil, cx)
 				elseif tern.now() >= deadline then
 					t.settled = true
@@ -852,14 +1183,64 @@ local function start_tunnel(f: Forward, cb: (ok: boolean, err: string?, cx: Wind
 	poll()
 end
 
--- Direct mode: ends f's ssh process, found by the port it holds.
-local function kill_tunnel(f: Forward)
-	local t = tunnels[key_of(f)]
+-- Direct mode: ends only the ssh processes recorded for f's tunnel. Returns
+-- true when our tunnel is gone (or was already gone); it never kills an ssh
+-- process the plugin did not start.
+local function kill_tunnel(f: Forward, cx: WindowCx, cb: (ok: boolean, err: string?, cx: WindowCx) -> ())
+	local k = key_of(f)
+	local t = tunnels[k]
 	if t then
 		t.stopping = true
 	end
+	local recorded = tunnel_pids(k)
+	local holder_set: { [number]: boolean } = {}
 	for _, pid in ssh_holders(f.lport) do
-		run(ssh.kill(pid), 5000, function() end)
+		holder_set[pid] = true
+	end
+	local targets: { number } = {}
+	for _, pid in recorded do
+		if holder_set[pid] then
+			table.insert(targets, pid)
+		end
+	end
+	if #targets == 0 then
+		if #recorded == 0 and next(holder_set) ~= nil then
+			if t then
+				t.stopping = false
+			end
+			cb(false, "no tracked ssh process holds this port; not killing it", cx)
+			return
+		end
+		set_tunnel_pids(k, nil)
+		if t then
+			t.pids = nil
+		end
+		cb(true, nil, cx)
+		return
+	end
+	local pending = #targets
+	local failed: string? = nil
+	for _, pid in targets do
+		run(ssh.kill(pid), 5000, function(res, rcx)
+			if res.status ~= 0 and failed == nil then
+				failed = ssh.error_line(res.stderr)
+			end
+			pending -= 1
+			if pending == 0 then
+				if failed then
+					if t then
+						t.stopping = false
+					end
+					cb(false, failed, rcx)
+				else
+					set_tunnel_pids(k, nil)
+					if t then
+						t.pids = nil
+					end
+					cb(true, nil, rcx)
+				end
+			end
+		end)
 	end
 end
 
@@ -895,9 +1276,10 @@ local function add_forward(cx: WindowCx, host: string, rhost: string, rport: num
 			return
 		end
 		refresh_local(function(cx2)
+			local current = forwards()
 			local tries: { number }
 			if lport then
-				if taken(lport) then
+				if taken(lport, current) then
 					cx2:toast("error", string.format("localhost:%d is already in use", lport), "Pick another local port")
 					return
 				end
@@ -905,7 +1287,7 @@ local function add_forward(cx: WindowCx, host: string, rhost: string, rport: num
 			else
 				tries = {}
 				for _, p in candidates(rport) do
-					if not taken(p) then
+					if not taken(p, current) then
 						table.insert(tries, p)
 					end
 				end
@@ -926,9 +1308,7 @@ local function add_forward(cx: WindowCx, host: string, rhost: string, rport: num
 						end
 						return
 					end
-					local list = forwards()
-					table.insert(list, f)
-					set_forwards(list)
+					save_forward(f)
 					remember_host(host)
 					fwd_state[key_of(f)] = "up"
 					fwd_error[key_of(f)] = nil
@@ -942,16 +1322,7 @@ local function add_forward(cx: WindowCx, host: string, rhost: string, rport: num
 end
 
 local function remove_forward(k: string)
-	local kept = {}
-	for _, g in forwards() do
-		if key_of(g) ~= k then
-			table.insert(kept, g)
-		end
-	end
-	set_forwards(kept)
-	fwd_state[k] = nil
-	fwd_error[k] = nil
-	unseen[k] = nil
+	delete_forward_state(k)
 end
 
 -- Stops forwarding k and forgets it. `why` explains a stop the user didn't
@@ -962,14 +1333,12 @@ local function stop_forward(k: string, why: string?)
 		return
 	end
 	local fwd = f :: Forward
-	-- Forgotten before ssh is asked, so no reconcile restores it meanwhile
-	-- and another window stopping it too finds it gone.
-	remove_forward(k)
+	set_stopping(k)
 	local function stopped(cx: WindowCx, err: string?)
-		if why then
+		if err then
+			cx:toast("error", "Couldn't stop localhost:" .. fwd.lport, err)
+		elseif why then
 			cx:toast("info", "Stopped forwarding localhost:" .. fwd.lport, why)
-		elseif err then
-			cx:toast("error", "ssh didn't confirm stopping localhost:" .. fwd.lport, err)
 		else
 			cx:toast("success", "Stopped forwarding localhost:" .. fwd.lport)
 		end
@@ -977,14 +1346,27 @@ local function stop_forward(k: string, why: string?)
 	end
 	if not ssh.MULTIPLEX then
 		refresh_local(function(cx)
-			kill_tunnel(fwd)
-			stopped(cx, nil)
+			kill_tunnel(fwd, cx, function(ok, err, kcx)
+				if ok then
+					remove_forward(k)
+					stopped(kcx, nil)
+				else
+					clear_stopping(k)
+					stopped(kcx, err)
+				end
+			end)
 		end)
 		return
 	end
 	run(ssh.cancel(fwd), 8000, function(res, cx)
 		local up = host_state[fwd.host]
-		stopped(cx, if res.status ~= 0 and up and up.state == "up" then ssh.error_line(res.stderr) else nil)
+		if res.status ~= 0 and up and up.state == "up" then
+			clear_stopping(k)
+			stopped(cx, ssh.error_line(res.stderr))
+			return
+		end
+		remove_forward(k)
+		stopped(cx, nil)
 	end)
 end
 
@@ -992,20 +1374,46 @@ end
 local function close_host(host: string, cb: (cx: WindowCx) -> ())
 	if not ssh.MULTIPLEX then
 		refresh_local(function(cx)
+			local list: { Forward } = {}
 			for _, f in forwards() do
 				if f.host == host then
-					kill_tunnel(f)
+					table.insert(list, f)
 				end
 			end
-			forget_host(host)
-			cb(cx)
+			if #list == 0 then
+				forget_host(host)
+				cb(cx)
+				return
+			end
+			local pending = #list
+			for _, f in list do
+				kill_tunnel(f, cx, function(_ok, _err, kcx)
+					pending -= 1
+					if pending == 0 then
+						forget_host(host)
+						cb(kcx)
+					end
+				end)
+			end
 		end)
 		return
 	end
 	run(ssh.exit(host), 8000, function(_res, cx)
 		forget_host(host)
-		pcall(tern.fs.remove, ssh.socket(host))
-		cb(cx)
+		claim_connect(host, function(owned, token, cx1)
+			if not owned then
+				cb(cx1)
+				return
+			end
+			run(ssh.check(host), 5000, function(res2, cx2)
+				local pid = ssh.master_pid(res2.stderr .. res2.stdout)
+				if not pid then
+					pcall(tern.fs.remove, ssh.socket(host))
+				end
+				release_connect(host, token)
+				cb(cx2)
+			end)
+		end)
 	end)
 end
 
@@ -1153,21 +1561,21 @@ end
 
 -- Stops forwards whose remote port nothing has listened on for IDLE_STOP_S,
 -- so a forward doesn't outlive its server. A scan of the connected host
--- finding the port empty starts the clock, kept in kv so windows and
--- reloads share it; a scan listing the port again, or the host going down,
--- clears it. When it runs out, one connection through ssh has the last
--- word: refused stops the forward; taken means the scan can't see the
--- port (see unseen); anything else starts the clock over. Forwards through
--- the host to another machine are never judged: a scan can't see there.
-local function retire_idle()
+-- finding the port empty starts the clock, kept per forward in the shared
+-- state so windows and reloads share it; a scan listing the port again, or
+-- the host going down, clears it. When it runs out, one connection through
+-- ssh has the last word: refused stops the forward; taken starts the clock
+-- over, since a scan can miss another user's program. Forwards through the
+-- host to another machine are never judged: a scan can't see there.
+local function retire_idle(flist: { Forward })
 	local was = idles()
 	local now = os.time()
 	local idle: { [string]: number } = {}
-	for _, f in forwards() do
+	for _, f in flist do
 		local k = key_of(f)
 		local hs = host_state[f.host]
 		local s = scans[f.host]
-		if not hs or hs.state ~= "up" or unseen[k] then
+		if not hs or hs.state ~= "up" then
 			continue
 		end
 		if not (s and s.ports) then
@@ -1185,8 +1593,11 @@ local function retire_idle()
 			run(ssh.reach(f), 5000, function(res, cx)
 				reaching[k] = nil
 				if res.status == 0 then
-					unseen[k] = true
-					set_idle(k, nil)
+					-- Something accepted: the scan can't see it (usually another
+					-- user's program). Start the clock over instead of hiding it forever.
+					if find_forward(k) then
+						set_idle(k, os.time())
+					end
 					render(cx)
 				elseif ssh.refused(res.stderr) then
 					stop_forward(k, string.format("Nothing has listened on %s %s for %d min", f.host, remote_label(f), IDLE_STOP_S // 60))
@@ -1196,15 +1607,15 @@ local function retire_idle()
 			end)
 		end
 	end
-	local changed = false
 	for k, t in idle do
-		changed = changed or was[k] ~= t
+		if was[k] ~= t then
+			set_idle(k, t)
+		end
 	end
 	for k in was do
-		changed = changed or idle[k] == nil
-	end
-	if changed then
-		set_idles(idle)
+		if idle[k] == nil then
+			set_idle(k, nil)
+		end
 	end
 end
 
@@ -1219,11 +1630,24 @@ local function reconcile(opts: { scan: boolean, force: boolean? })
 	end
 	reconciling = true
 	reconcile_started = tern.now()
-	local hosts = all_hosts()
+	local hosts: { string }
+	if opts.scan then
+		hosts = all_hosts()
+	else
+		hosts = {}
+		local seen: { [string]: boolean } = {}
+		for _, f in forwards() do
+			if not seen[f.host] then
+				seen[f.host] = true
+				table.insert(hosts, f.host)
+			end
+		end
+	end
 	local pending = #hosts + 1
 
 	local function apply(cx: WindowCx)
 		reconciling = false
+		local flist = forwards()
 		-- A stored host whose machine an earlier one already reaches goes,
 		-- with its connection, unless forwards ride it. Identities not read
 		-- yet are read for a later pass.
@@ -1247,17 +1671,23 @@ local function reconcile(opts: { scan: boolean, force: boolean? })
 		end
 		if not ssh.MULTIPLEX and local_ports then
 			-- Direct mode, fresh VM (a reload, a new window): a host is
-			-- connected when ssh still holds one of its forwards.
-			for _, f in forwards() do
+			-- connected only when a tunnel pid recorded for one of its forwards
+			-- still holds that port. An unrelated user's ssh does not count.
+			for _, f in flist do
 				if host_state[f.host] == nil then
-					host_state[f.host] = if #ssh_holders(f.lport) > 0 then { state = "up" } else nil
+					local holders = (local_ports :: ssh.LocalPorts)[f.lport] or {}
+					local found = false
+					for _, pid in tunnel_pids(key_of(f)) do
+						found = found or holders[pid] == true
+					end
+					host_state[f.host] = if found then { state = "up" } else nil
 				end
 			end
 			for _, host in hosts do
 				host_state[host] = host_state[host] or { state = "down" }
 			end
 		end
-		for _, f in forwards() do
+		for _, f in flist do
 			local k = key_of(f)
 			local hs = host_state[f.host]
 			local up = hs ~= nil and hs.state == "up"
@@ -1265,14 +1695,22 @@ local function reconcile(opts: { scan: boolean, force: boolean? })
 				fwd_state[k] = if up then "up" elseif hs and hs.state == "connecting" then "unknown" else "down"
 				continue
 			end
-			-- Ours is the master's pid, or in direct mode any ssh. Up only when
-			-- ours alone holds the port: ssh binds 127.0.0.1 and ::1 and
-			-- succeeds if either binds, so another program can hold the other
-			-- one and catch the connections.
+			-- Ours is the master's pid, or in direct mode an ssh pid recorded
+			-- for this tunnel. Up only when ours alone holds the port: ssh binds
+			-- 127.0.0.1 and ::1 and succeeds if either binds, so another program
+			-- can hold the other one and catch the connections.
+			local recorded: { [number]: boolean } = {}
+			if not ssh.MULTIPLEX then
+				for _, pid in tunnel_pids(k) do
+					recorded[pid] = true
+				end
+			end
 			local ours = false
 			local others = {}
 			for pid in (local_ports :: ssh.LocalPorts)[f.lport] or {} do
-				local mine = if ssh.MULTIPLEX then up and pid == (hs :: HostState).pid else ssh.is_ssh(local_names[pid])
+				local mine = if ssh.MULTIPLEX
+					then up and pid == (hs :: HostState).pid
+					else ssh.is_ssh(local_names[pid]) and recorded[pid] == true
 				if mine then
 					ours = true
 				else
@@ -1285,7 +1723,7 @@ local function reconcile(opts: { scan: boolean, force: boolean? })
 			elseif ours then
 				fwd_state[k] = "up"
 				fwd_error[k] = nil
-			elseif up and fwd_state[k] ~= "restoring" and not tunnels[k] then
+			elseif up and fwd_state[k] ~= "restoring" and not tunnels[k] and not is_stopping(k) then
 				fwd_state[k] = "restoring"
 				open_forward(f, function(ok, err, rcx)
 					fwd_state[k] = if ok then "up" else "down"
@@ -1296,12 +1734,12 @@ local function reconcile(opts: { scan: boolean, force: boolean? })
 				fwd_state[k] = if hs and hs.state == "connecting" then "unknown" else "down"
 			end
 		end
-		retire_idle()
+		retire_idle(flist)
 		-- Down hosts carrying forwards reconnect on their own. A host leaves
 		-- the schedule once one of its forwards is up, or when it carries
 		-- none: `forwarding` is nil then, else whether one is up.
 		local forwarding: { [string]: boolean } = {}
-		for _, f in forwards() do
+		for _, f in flist do
 			forwarding[f.host] = forwarding[f.host] or fwd_state[key_of(f)] == "up"
 		end
 		local schedule = retries()
@@ -1420,7 +1858,7 @@ local function pick_host(cx: WindowCx, cb: (host: string, cx: WindowCx) -> ())
 			current = up,
 		})
 	end
-	for _, h in strings(KV_RECENT) do
+	for _, h in recent_hosts() do
 		add(h, "Recent", nil, "history")
 	end
 	local ok, hosts = pcall(cx.hosts.list, cx.hosts)
@@ -1461,8 +1899,9 @@ end
 local function pick_port(cx: WindowCx, host: string)
 	local items = {}
 	local s = scans[host]
+	local list = forwards()
 	for _, l in (s and s.ports) or {} do
-		local f = forward_of(host, l.target, l.port)
+		local f = forward_of(host, l.target, l.port, list)
 		if not f then
 			table.insert(items, {
 				label = tostring(l.port),
@@ -1662,9 +2101,10 @@ tern.command({
 	end,
 	run = function(cx: WindowCx)
 		local items = {}
+		local list = forwards()
 		for _, h in all_hosts() do
 			local n = 0
-			for _, f in forwards() do
+			for _, f in list do
 				if f.host == h then
 					n += 1
 				end
@@ -1717,11 +2157,9 @@ tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean?
 	return true
 end)
 
-tern.chrome.status(function(_pane: StatusPaneInfo): { StatusSegment }?
-	local list = forwards()
-	if #list == 0 then
-		return nil
-	end
+-- What the status segment and the widget say about `list`: the one
+-- forward's port or how many there are, and how many are down.
+local function summary(list: { Forward }): (string, number)
 	local bad = 0
 	for _, f in list do
 		local st = fwd_state[key_of(f)]
@@ -1733,8 +2171,91 @@ tern.chrome.status(function(_pane: StatusPaneInfo): { StatusSegment }?
 	if bad > 0 then
 		text ..= string.format(" · %d down", bad)
 	end
+	return text, bad
+end
+
+tern.chrome.status(function(_pane: StatusPaneInfo): { StatusSegment }?
+	local list = forwards()
+	if #list == 0 then
+		return nil
+	end
+	local text, bad = summary(list)
 	return { { text = text, icon = "swap", tone = if bad > 0 then "error" else "muted", command = SHOW } }
 end)
+
+-- The widget bar's button (the user places it from palette › Edit widgets…):
+-- it shows the same summary, a click opens the panel, and its card lists the
+-- forwards with Open and Stop. Tern from before the widget bar has no
+-- `tern.chrome.widget`; there the segment is all there is.
+local WIDGET = "ports"
+-- All the rows a card keeps.
+local CARD_ROWS = 32
+-- A forward's dot tone as a card row's tone.
+local CARD_TONE: { [string]: string } = {
+	muted = "muted",
+	success = "ok",
+	pending = "accent",
+	error = "error",
+	warning = "warn",
+}
+
+if tern.chrome.widget then
+	tern.chrome.widget(WIDGET, {
+		name = TITLE,
+		description = "Ports forwarded from ssh hosts to localhost",
+		icon = "swap",
+		render = function(_pane: StatusPaneInfo?): WidgetView?
+			local list = forwards()
+			if #list == 0 then
+				return { text = TITLE, tone = "muted", title = "No ports forwarded", command = SHOW }
+			end
+			local text, bad = summary(list)
+			local idle = idles()
+			local rows: { WidgetCardRow } = {}
+			for _, f in list do
+				if #rows == CARD_ROWS then
+					break
+				end
+				local st = status_of(f, idle)
+				-- The row's id is the forward's key, so a click on its buttons
+				-- names the forward the row was drawn for. Tern leaves a row
+				-- whose id is over 64 characters out: a host name that long
+				-- loses its buttons here.
+				table.insert(rows, {
+					id = key_of(f),
+					-- The port first, the host after it, and no label: a card row
+					-- is about 270px wide with its two buttons, and a host name in
+					-- the label column squeezes the port until that is cut too. A
+					-- host name too long for the row is cut; the tone says how the
+					-- forward is.
+					text = string.format("localhost:%d · %s", f.lport, f.host),
+					tone = CARD_TONE[st.dot],
+					actions = { { id = "open", label = "Open" }, { id = "stop", label = "Stop" } },
+				})
+			end
+			return { text = text, tone = if bad > 0 then "error" else "muted", command = SHOW, card = rows }
+		end,
+	})
+
+	-- The card stays open after a click, so what it shows changes in place.
+	tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
+		if ev.widget ~= WIDGET then
+			return false
+		end
+		local f = find_forward(ev.row)
+		if f then
+			if ev.act == "open" then
+				open_port(cx, f.lport)
+			elseif ev.act == "stop" then
+				stop_forward(ev.row)
+				-- The forward is forgotten already; redraw the card now rather
+				-- than when ssh has answered.
+				tern.chrome.refresh()
+			end
+		end
+		return true
+	end)
+end
 
 ---------------------------------------------------------------------------
 -- Ticking
@@ -1742,7 +2263,7 @@ end)
 local function tick()
 	tern.timer(TICK_MS, function(cx: WindowCx?)
 		local open = cx ~= nil and #panels(cx :: WindowCx) > 0
-		if open or #all_hosts() > 0 then
+		if open or #forwards() > 0 then
 			reconcile({ scan = open })
 		end
 		tick()
@@ -1751,8 +2272,10 @@ end
 
 -- First reading right after load (a reload runs no window_start), then every TICK_MS.
 tern.timer(0, function(cx: WindowCx?)
-	if cx and #all_hosts() > 0 then
-		reconcile({ scan = #panels(cx :: WindowCx) > 0 })
+	migrate_legacy()
+	local wcx = cx :: WindowCx
+	if cx and (#panels(wcx) > 0 or #forwards() > 0) then
+		reconcile({ scan = #panels(wcx) > 0 })
 	end
 end)
 tick()

@@ -30,8 +30,11 @@ tern plugin link ~/Documents/tern-plugins/ports
 Opening a port follows Tern's "Where web links open" setting (`link_target`):
 `Browser` uses the system's default browser, `Tern` a Tern browser tab.
 
-The status line shows the forwards (`localhost:3000`, `2 ports`, `… · 1 down`);
-clicking it opens the panel.
+The **Ports** widget (add it from palette › **Edit widgets…**) shows the
+forwards (`localhost:3000`, `2 ports`, `… · 1 down`); clicking it opens the
+panel, and resting the pointer on it lists each forward with **Open** and
+**Stop**. With no forwards it reads `Ports`. The same summary is a status
+segment, so the **Plugin segments** widget shows it too.
 
 The local port matches the remote port. Ports below 1024 get 10000 added
 (80 → 10080). A local port already in use moves to the next free one.
@@ -67,7 +70,7 @@ lists that machine's ports in the Listening ports block (see
 [iPhone and iPad](#iphone-and-ipad)).
 
 - **macOS/Linux: one connection per host.** Each host has one OpenSSH control master
-  (`ssh -M -f -N`) on a socket in `$XDG_RUNTIME_DIR` or `$TMPDIR`. Forwards
+  (`ssh -M -f -N`) on a socket in `$XDG_RUNTIME_DIR`, a per-user `$TMPDIR`, or `~/.cache/tern-ports`. Forwards
   are added and removed with `ssh -O forward` and `ssh -O cancel` on that
   socket, so no ssh process runs per forward. The master stays up across
   windows, plugin reloads and Tern restarts until you disconnect or the link
@@ -92,10 +95,10 @@ lists that machine's ports in the Listening ports block (see
     gets no answer, and the plugin remembers which one worked for each host.
 - **Saved state.** The forwards you asked for, the reconnect schedule, and
   since when each forward's remote port has had nothing listening are kept
-  in the plugin's `kv.json`, which every window shares.
+  as small files in the plugin's data directory, shared by every window.
 - **Checks every 10 s.**
   - On macOS/Linux, `ssh -O check` tells whether each master is up.
-  - Local listeners come from `lsof`, or `netstat`/`tasklist` on Windows.
+  - Local listeners come from `ss` or `lsof` on Linux, `lsof` on macOS, or `netstat`/`tasklist` on Windows.
   - A forward whose host is connected but whose port isn't held is added again.
     This happens after a reconnect, or when something cancelled it.
   - A forward whose port another program also holds is marked **Port taken
@@ -165,8 +168,9 @@ carries the same version.
 ## Requirements
 
 - OpenSSH 7.7 or later (for `ssh://` destinations and `-O forward`).
-- On macOS/Linux, `lsof` on this machine, which macOS ships. Without it,
-  forwards are only checked through the master. Windows uses its built-in
-  `netstat`, `tasklist`, and `taskkill` instead.
+- On Linux, `ss` (iproute2) or `lsof` on this machine. On macOS, `lsof`,
+  which macOS ships. Without either, forwards are only checked through the
+  master. Windows uses its built-in `netstat`, `tasklist`, and `taskkill`
+  instead.
 - On the remote, to list its ports: `ss`, `lsof` or `netstat` on Unix, or
   nothing extra on Windows.

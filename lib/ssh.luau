@@ -48,14 +48,47 @@ local function fnv(s: string): string
 	return string.format("%08x", h)
 end
 
+local SOCKET_DIR: string? = nil
+
+local function trim_slashes(dir: string): string
+	return (string.gsub(dir, "/+$", ""))
+end
+
+-- A private directory for control sockets: XDG_RUNTIME_DIR, a per-user TMPDIR,
+-- or a cache directory under HOME. Never a shared /tmp: another local user
+-- could squat the predictable socket path (OpenSSH's ssh_config(5) asks for
+-- a directory not writable by others).
 local function socket_dir(): string
-	for _, var in { "XDG_RUNTIME_DIR", "TMPDIR" } do
-		local dir = tern.getenv(var)
-		if dir and dir ~= "" then
-			return (string.gsub(dir, "/+$", ""))
+	if SOCKET_DIR then
+		return SOCKET_DIR
+	end
+	local xdg = tern.getenv("XDG_RUNTIME_DIR")
+	if xdg and xdg ~= "" then
+		SOCKET_DIR = trim_slashes(xdg)
+		return SOCKET_DIR
+	end
+	local tmp = tern.getenv("TMPDIR")
+	if tmp and tmp ~= "" then
+		local t = trim_slashes(tmp)
+		if t ~= "/tmp" and t ~= "/var/tmp" then
+			SOCKET_DIR = t
+			return SOCKET_DIR
 		end
 	end
-	return "/tmp"
+	local base = tern.getenv("XDG_CACHE_HOME")
+	if not base or base == "" then
+		local home = tern.getenv("HOME") or tern.getenv("USERPROFILE")
+		if home and home ~= "" then
+			base = trim_slashes(home) .. "/.cache"
+		end
+	end
+	local dir = if base and base ~= "" then trim_slashes(base) .. "/tern-ports" else tern.plugin.data .. "/sockets"
+	local ok, exists = pcall(tern.fs.exists, dir)
+	if not (ok and exists) then
+		pcall(tern.fs.mkdir, dir)
+	end
+	SOCKET_DIR = dir
+	return SOCKET_DIR
 end
 
 function M.socket(host: string): string
@@ -87,14 +120,22 @@ local function argv(host: string, options: { string }, command: string?): { stri
 	return out
 end
 
--- A command line from argv for a terminal pane on this machine: no shell
--- syntax, so sh, zsh, fish, cmd and PowerShell run it the same way. Plain
--- words stay bare; others (a socket dir with spaces) get double quotes,
--- which every one of those shells reads.
+local function shell_quote(s: string): string
+	return "'" .. string.gsub(s, "'", "'\\''") .. "'"
+end
+
+-- A command line from argv for a terminal pane on this machine: quote every
+-- argument for the local shell, so sh, zsh and fish read it literally and
+-- cmd/PowerShell get the Windows double-quote form. No bare words: a host
+-- like [::1] would otherwise be a shell glob.
 local function command_line(args: { string }): string
 	local parts = {}
 	for _, a in args do
-		table.insert(parts, if string.find(a, "^[%w%._@/=:%-%[%]]+$") then a else '"' .. a .. '"')
+		if tern.runtime.os == "windows" then
+			table.insert(parts, '"' .. string.gsub(a, '"', '\\"') .. '"')
+		else
+			table.insert(parts, shell_quote(a))
+		end
 	end
 	return table.concat(parts, " ")
 end
@@ -116,10 +157,6 @@ function M.master(host: string): { string }
 	local opts = { "-o", "BatchMode=yes" }
 	table.move(MASTER_OPTS, 1, #MASTER_OPTS, #opts + 1, opts)
 	return argv(host, opts)
-end
-
-local function shell_quote(s: string): string
-	return "'" .. string.gsub(s, "'", "'\\''") .. "'"
 end
 
 -- The master in a terminal pane on this machine, where ssh can ask for
@@ -236,18 +273,41 @@ M.LOCAL_SCAN = if tern.runtime.os == "windows"
 	then { "cmd", "/c", "echo @win& netstat -ano & tasklist /fo csv /nh" }
 	else { "sh", "-c", SCAN_POSIX }
 
+local SCAN_MARKERS: { [string]: boolean } = { ss = true, lsof = true, netstat = true, win = true }
+
+-- The marker line the scan script prints first: @ss, @lsof, @netstat or @win.
+-- A banner or MOTD can contain an email like admin@example.com, so only a
+-- whole marked line counts.
+local function scan_tool(out: string): string?
+	for line in string.gmatch(out, "[^\r\n]+") do
+		local tool = string.match(line, "^@(%a+)%s*$")
+		if tool and SCAN_MARKERS[tool] then
+			return tool
+		end
+	end
+	return nil
+end
+
 -- Whether a scan's output came from a script that ran (it may list no ports).
 -- A shell that didn't understand the command prints no marker line.
 function M.scanned(out: string): boolean
-	return string.find(out, "^@%a+") ~= nil or string.find(out, "\n@%a+") ~= nil
+	return scan_tool(out) ~= nil
 end
 
--- This machine's listening TCP sockets with their pids and program names:
--- `lsof -F` fields (`p<pid>`, `c<command>`, `n<addr>` lines), or on Windows
--- netstat and tasklist as the remote Windows scan runs them.
-M.LOCAL_LISTENERS = if tern.runtime.os == "windows"
-	then { "cmd", "/c", "netstat -ano -p TCP & tasklist /fo csv /nh" }
-	else { "lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn" }
+-- This machine's listening TCP sockets with their pids and program names.
+-- Linux has `ss` from iproute2 almost everywhere, so try it before lsof;
+-- macOS uses its bundled lsof first. Windows uses netstat and tasklist.
+M.LOCAL_SCANS = if tern.runtime.os == "windows"
+	then { { "cmd", "/c", "netstat -ano -p TCP & tasklist /fo csv /nh" } }
+	elseif tern.runtime.os == "linux"
+	then {
+		{ "ss", "-ltnpH" },
+		{ "lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn" },
+	}
+	else {
+		{ "lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn" },
+		{ "ss", "-ltnpH" },
+	}
 
 -- `Master running (pid=N)` from `-O check`; nil when no master answers.
 function M.master_pid(out: string): number?
@@ -306,8 +366,11 @@ type WindowsRow = { addr: string, port: number, pid: number }
 -- localized, so a listener is what has no foreign port.
 local function windows_listeners(out: string): ({ WindowsRow }, { [number]: string })
 	local names: { [number]: string } = {}
-	for name, pid in string.gmatch(out, '\n"([^"]*)","(%d+)"') do
-		names[tonumber(pid) :: number] = name
+	for line in string.gmatch(out, "[^\r\n]+") do
+		local name, pid = string.match(line, '^"([^"]*)","(%d+)"')
+		if name and pid then
+			names[tonumber(pid) :: number] = name
+		end
 	end
 	local rows: { WindowsRow } = {}
 	for line in string.gmatch(out, "[^\r\n]+") do
@@ -324,7 +387,9 @@ end
 
 export type LocalPorts = { [number]: { [number]: boolean } }
 
--- Port → set of pids, and pid → program name, from LOCAL_LISTENERS' output.
+-- Port → set of pids, and pid → program name, from LOCAL_SCANS' output:
+-- `ss -ltnpH`, `lsof -Fpcn`, or Windows netstat/tasklist. A listener whose
+-- pid isn't visible to us gets pid 0 so the port still counts as taken.
 function M.parse_local(out: string): (LocalPorts, { [number]: string })
 	local ports: LocalPorts = {}
 	local function add(port: number, pid: number)
@@ -339,6 +404,29 @@ function M.parse_local(out: string): (LocalPorts, { [number]: string })
 		return ports, names
 	end
 	local names: { [number]: string } = {}
+	for line in string.gmatch(out, "[^\r\n]+") do
+		local f = {}
+		for w in string.gmatch(line, "%S+") do
+			table.insert(f, w)
+		end
+		if f[1] == "LISTEN" and f[4] then
+			local port = tonumber(string.match(f[4], ":(%d+)$") or "")
+			if port and port >= 1 and port <= 65535 then
+				local any = false
+				for name, pid in string.gmatch(line, '%("([^"]+)",pid=(%d+)') do
+					local n = tonumber(pid)
+					if n then
+						names[n] = name
+						add(port, n)
+						any = true
+					end
+				end
+				if not any then
+					add(port, 0)
+				end
+			end
+		end
+	end
 	local pid: number? = nil
 	for line in string.gmatch(out, "[^\n]+") do
 		local tag, rest = string.sub(line, 1, 1), string.sub(line, 2)
@@ -348,7 +436,7 @@ function M.parse_local(out: string): (LocalPorts, { [number]: string })
 			names[pid] = rest
 		elseif tag == "n" and pid then
 			local port = tonumber(string.match(rest, ":(%d+)$") or "")
-			if port then
+			if port and port >= 1 and port <= 65535 then
 				add(port, pid)
 			end
 		end
@@ -374,10 +462,10 @@ end
 
 -- Listeners from the scan script's output, one per port, sorted by port.
 function M.parse_scan(out: string): { Listener }
-	local tool = string.match(out, "@(%a+)")
+	local tool = scan_tool(out)
 	local byport: { [number]: Listener } = {}
 	local function add(addr: string?, port: number?, process: string?)
-		if not addr or not port then
+		if not addr or not port or port < 1 or port > 65535 then
 			return
 		end
 		local l = byport[port]
@@ -430,16 +518,31 @@ local function unbracket(addr: string): string
 	return string.lower((string.gsub(addr, "^%[(.*)%]$", "%1")))
 end
 
+local function is_loopback(addr: string): boolean
+	local a = unbracket(addr)
+	return a == "localhost" or a == "::1" or string.find(a, "^127%.") ~= nil or string.find(a, "^::ffff:127%.") ~= nil
+end
+
+local function addr_matches(target: string, addr: string): boolean
+	local a = unbracket(addr)
+	if WILDCARD[a] == true then
+		return true
+	end
+	if target == "localhost" then
+		return is_loopback(a)
+	end
+	return a == target
+end
+
 -- What a scan's listeners say about forward f: true when something listens
--- on its port, false when nothing does and f goes to the host itself
--- (loopback, a wildcard, or an address the host listens on), nil when f
--- goes through the host to another machine, which a scan can't see.
+-- on f's port at an address f can reach, false when nothing does and f goes
+-- to the host itself (loopback, a wildcard, or an address the host listens
+-- on), nil when f goes through the host to another machine, which a scan
+-- can't see.
 function M.listening(f: Forward, ports: { Listener }): boolean?
 	local rhost = unbracket(f.rhost)
-	local here = rhost == "localhost" or rhost == "::1" or WILDCARD[rhost] == true or string.find(rhost, "^127%.") ~= nil
-	local open = false
+	local here = rhost == "localhost" or is_loopback(rhost) or WILDCARD[rhost] == true
 	for _, l in ports do
-		open = open or l.port == f.rport
 		for _, a in l.addrs do
 			here = here or unbracket(a) == rhost
 		end
@@ -447,7 +550,16 @@ function M.listening(f: Forward, ports: { Listener }): boolean?
 	if not here then
 		return nil
 	end
-	return open
+	for _, l in ports do
+		if l.port == f.rport then
+			for _, a in l.addrs do
+				if addr_matches(rhost, a) then
+					return true
+				end
+			end
+		end
+	end
+	return false
 end
 
 -- A typed forward: `8080`, `3000:8080` (local:remote), `db.internal:5432`
@@ -482,6 +594,9 @@ function M.parse_spec(s: string): ({ lport: number?, rhost: string?, rport: numb
 		if lport then
 			rport = port(parts[2])
 		else
+			if string.find(parts[1], "^%d+$") then
+				return nil, "Not a local port: " .. parts[1]
+			end
 			rhost, rport = parts[1], port(parts[2])
 		end
 	elseif #parts == 3 then
