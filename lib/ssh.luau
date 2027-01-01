@@ -38,10 +38,10 @@ end
 
 -- FNV-1a, 32 bits, as 8 hex digits: a short stable name per host, so the
 -- socket path stays under the 104-byte limit of macOS Unix sockets.
-local function fnv(s: string): string
+function M.host_id(host: string): string
 	local h = 2166136261
-	for i = 1, #s do
-		h = bit32.bxor(h, string.byte(s, i))
+	for i = 1, #host do
+		h = bit32.bxor(h, string.byte(host, i))
 		-- h * 16777619 (2^24 + 403) mod 2^32, without leaving exact doubles.
 		h = (bit32.lshift(h, 24) + h * 403) % 4294967296
 	end
@@ -64,15 +64,16 @@ local function socket_dir(): string
 	end
 	local xdg = tern.getenv("XDG_RUNTIME_DIR")
 	if xdg and xdg ~= "" then
-		SOCKET_DIR = trim_slashes(xdg)
-		return SOCKET_DIR
+		local dir = trim_slashes(xdg)
+		SOCKET_DIR = dir
+		return dir
 	end
 	local tmp = tern.getenv("TMPDIR")
 	if tmp and tmp ~= "" then
 		local t = trim_slashes(tmp)
 		if t ~= "/tmp" and t ~= "/var/tmp" then
 			SOCKET_DIR = t
-			return SOCKET_DIR
+			return t
 		end
 	end
 	local base = tern.getenv("XDG_CACHE_HOME")
@@ -88,11 +89,11 @@ local function socket_dir(): string
 		pcall(tern.fs.mkdir, dir)
 	end
 	SOCKET_DIR = dir
-	return SOCKET_DIR
+	return dir
 end
 
 function M.socket(host: string): string
-	return socket_dir() .. "/tern-ports-" .. fnv(host) .. ".sock"
+	return socket_dir() .. "/tern-ports-" .. M.host_id(host) .. ".sock"
 end
 
 -- Whether this machine's ssh shares one connection per host (see the top).
@@ -259,7 +260,8 @@ local SCAN_POSIX = "if command -v ss >/dev/null 2>&1; then echo @ss; ss -ltnpH; 
 -- Windows: OpenSSH's default shell there is cmd or PowerShell; both run
 -- `cmd /c "…"` the same way, and `&` chains inside cmd. tasklist maps the
 -- pids netstat prints to program names.
-local SCAN_WINDOWS = 'cmd /c "echo @win& netstat -ano & tasklist /fo csv /nh"'
+local SCAN_WINDOWS_BODY = "echo @win& netstat -ano & tasklist /fo csv /nh"
+local SCAN_WINDOWS = 'cmd /c "' .. SCAN_WINDOWS_BODY .. '"'
 
 export type ScanKind = "posix" | "windows"
 
@@ -269,9 +271,7 @@ function M.scan(host: string, kind: ScanKind): { string }
 end
 
 -- The same scan of this machine, for the host half: no ssh, no login shell.
-M.LOCAL_SCAN = if tern.runtime.os == "windows"
-	then { "cmd", "/c", "echo @win& netstat -ano & tasklist /fo csv /nh" }
-	else { "sh", "-c", SCAN_POSIX }
+M.LOCAL_SCAN = if tern.runtime.os == "windows" then { "cmd", "/c", SCAN_WINDOWS_BODY } else { "sh", "-c", SCAN_POSIX }
 
 local SCAN_MARKERS: { [string]: boolean } = { ss = true, lsof = true, netstat = true, win = true }
 
@@ -287,7 +287,6 @@ local function scan_tool(out: string): string?
 	end
 	return nil
 end
-
 -- Whether a scan's output came from a script that ran (it may list no ports).
 -- A shell that didn't understand the command prints no marker line.
 function M.scanned(out: string): boolean
@@ -444,9 +443,11 @@ function M.parse_local(out: string): (LocalPorts, { [number]: string })
 	return ports, names
 end
 
-local WILDCARD = { ["0.0.0.0"] = true, ["*"] = true, ["::"] = true, ["[::]"] = true }
+local WILDCARD: { [string]: boolean } = { ["0.0.0.0"] = true, ["*"] = true, ["::"] = true, ["[::]"] = true }
 
-local function target_of(addrs: { string }): string
+-- Where a forward connects to on the remote side to reach a listener
+-- bound to addrs (not empty).
+function M.target_of(addrs: { string }): string
 	local v6loop = false
 	for _, a in addrs do
 		if WILDCARD[a] or a == "127.0.0.1" then
@@ -505,10 +506,10 @@ function M.parse_scan(out: string): { Listener }
 	end
 	local list: { Listener } = {}
 	for _, l in byport do
-		l.target = target_of(l.addrs)
+		l.target = M.target_of(l.addrs)
 		table.insert(list, l)
 	end
-	table.sort(list, function(a, b)
+	table.sort(list, function(a: Listener, b: Listener): boolean
 		return a.port < b.port
 	end)
 	return list
@@ -566,11 +567,12 @@ end
 -- (remote host:port) or `3000:db.internal:5432`; IPv6 hosts in brackets.
 -- lport and rhost are nil when the user left them to us.
 function M.parse_spec(s: string): ({ lport: number?, rhost: string?, rport: number }?, string?)
-	s = string.gsub(s, "^%s*(.-)%s*$", "%1")
-	local parts = {}
-	local rest = s
+	s = (string.gsub(s, "^%s*(.-)%s*$", "%1"))
+	local parts: { string } = {}
+	local rest: string = s
 	while rest ~= "" do
-		local part, after
+		local part: string? = nil
+		local after: string? = nil
 		if string.sub(rest, 1, 1) == "[" then
 			part, after = string.match(rest, "^%[([^%]]*)%]:?(.*)$")
 		else
@@ -580,13 +582,15 @@ function M.parse_spec(s: string): ({ lport: number?, rhost: string?, rport: numb
 			return nil, "Unbalanced [ in " .. s
 		end
 		table.insert(parts, part)
-		rest = after
+		rest = after or ""
 	end
 	local function port(p: string?): number?
 		local n = tonumber(p or "")
 		return if M.valid_port(n) then n else nil
 	end
-	local lport, rhost, rport
+	local lport: number? = nil
+	local rhost: string? = nil
+	local rport: number? = nil
 	if #parts == 1 then
 		rport = port(parts[1])
 	elseif #parts == 2 then
@@ -653,25 +657,33 @@ export type Resolved = { user: string, addr: string, keyname: string, known_host
 function M.parse_resolved(out: string): Resolved?
 	local opts: { [string]: string } = {}
 	for line in string.gmatch(out, "[^\r\n]+") do
-		local key, value = string.match(line, "^(%S+)%s+(.-)%s*$")
-		if key and value and opts[string.lower(key)] == nil then
-			opts[string.lower(key)] = value
+		local key: string?, value: string? = string.match(line, "^(%S+)%s+(.-)%s*$")
+		if key and value then
+			local name = string.lower(key)
+			if opts[name] == nil then
+				opts[name] = value
+			end
 		end
 	end
-	local port = tonumber(opts.port or "22")
-	if not opts.user or not opts.hostname or not port then
+	local user: string? = opts["user"]
+	local hostname: string? = opts["hostname"]
+	local port_text: string = opts["port"] or "22"
+	local port = tonumber(port_text)
+	if not user or not hostname or not port or not M.valid_port(port) then
 		return nil
 	end
-	local addr = if port == 22 then opts.hostname else "[" .. opts.hostname .. "]:" .. port
-	local files = {}
+	local addr: string = if port == 22 then hostname else string.format("[%s]:%d", hostname, port)
+	local alias: string? = opts["hostkeyalias"]
+	local files: { string } = {}
 	for _, key in { "userknownhostsfile", "globalknownhostsfile" } do
-		for path in string.gmatch(opts[key] or "", "%S+") do
+		local list: string = opts[key] or ""
+		for path in string.gmatch(list, "%S+") do
 			if path ~= "none" then
 				table.insert(files, path)
 			end
 		end
 	end
-	return { user = opts.user, addr = string.lower(addr), keyname = opts.hostkeyalias or addr, known_hosts = files }
+	return { user = user, addr = string.lower(addr), keyname = alias or addr, known_hosts = files }
 end
 
 -- The keys file holds for name (hashed entries included); exits 1 when none.
@@ -693,13 +705,65 @@ function M.parse_known_keys(out: string): { string }
 end
 
 -- The ssh destination behind a Tern remote host's address: Tern's own port
--- is not ssh's, so `user@host:port` becomes `user@host`.
+-- is not ssh's, so `user@host:port` becomes `user@host`, `user@[::1]:port`
+-- becomes `user@::1`, and a bare IPv6 address stays. "" when ssh can't use
+-- it: not a valid destination, or a relay-only endpoint id (66 hex digits).
 function M.from_tern_address(address: string): string
-	local base = string.match(address, "^(.-):%d+$")
-	if base and not string.find(base, ":", 1, true) then
-		return base
+	local user: string = ""
+	local rest: string = address
+	local u: string?, r: string? = string.match(address, "^([^@]+)@([^@]+)$")
+	if u and r then
+		if not string.find(u, "^[%w%._%-]+$") then
+			return ""
+		end
+		user = u
+		rest = r
+	elseif string.find(address, "@", 1, true) then
+		return ""
 	end
-	return address
+
+	local host: string = ""
+	local port: string? = nil
+	local bare: string? = string.match(rest, "^%[([%x:%.]+)%]$")
+	local bracketed: string?, bracketed_port: string? = string.match(rest, "^%[([%x:%.]+)%]:(%d+)$")
+	if bare or bracketed then
+		host = bare or bracketed or ""
+		port = bracketed_port
+		if not string.find(host, ":", 1, true) then
+			return ""
+		end
+	elseif string.find(rest, "[%[%]]") then
+		return ""
+	else
+		local _, colons = string.gsub(rest, ":", "")
+		if colons >= 2 then
+			if not string.find(rest, "^[%x:%.]+$") then
+				return ""
+			end
+			host = rest
+		elseif colons == 1 then
+			local name: string?, p: string? = string.match(rest, "^([^:]+):(%d+)$")
+			if not name then
+				return ""
+			end
+			host = name
+			port = p
+		else
+			host = rest
+		end
+	end
+
+	if host == "" or string.find(host, "[^%w%._:%-]") then
+		return ""
+	end
+	if port and not M.valid_port(tonumber(port)) then
+		return ""
+	end
+	if #host == 66 and not string.find(host, "%X") then
+		return ""
+	end
+	local dest = if user ~= "" then user .. "@" .. host else host
+	return if M.valid_host(dest) then dest else ""
 end
 
 return M

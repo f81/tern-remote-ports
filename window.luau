@@ -27,6 +27,9 @@
 -- session's host and opens them through Tern's link instead of forwarding.
 
 local ssh = require("./lib/ssh")
+local sessions = require("./lib/sessions")
+local panel = require("./lib/panel")
+local chrome = require("./lib/chrome")
 
 type Forward = ssh.Forward
 type Listener = ssh.Listener
@@ -75,7 +78,16 @@ type HostState = {
 	error: string?,
 }
 type FwdState = "unknown" | "up" | "down" | "restoring" | "conflict"
-type Scan = { at: number, ports: { Listener }?, error: string? }
+-- `native`: listed through a Tern session's host half, not ssh.
+type Scan = { at: number, ports: { Listener }?, error: string?, native: boolean? }
+-- The Tern session the panel and Forward look at by default: the source
+-- sessions.attached prefers, and the stored name of its machine (`host`,
+-- once `resolved`).
+type Pref = { src: sessions.Source, host: string, resolved: boolean }
+-- A look at one host's listening ports in flight, and who waits on it.
+-- `explicit`: the user asked for it (a chosen host, Forward, Connect), so it
+-- may connect where a lookup nobody asked for may not.
+type Finding = { waiters: { (cx: WindowCx) -> () }, explicit: boolean }
 
 -- Runtime state of this window's VM; the truth is ssh's, this is its last reading.
 local host_state: { [string]: HostState } = {}
@@ -101,6 +113,18 @@ local merging: { [string]: boolean } = {}
 local reaching: { [string]: boolean } = {}
 local reconciling = false
 local reconcile_started = 0
+-- Live Tern sessions as sources (last read), and the preferred one.
+local sources: { sessions.Source } = {}
+local pref: Pref? = nil
+-- Hosts the user disconnected or forgot: no discovery, Show, Refresh, tick or
+-- change of session brings them back; only the user naming the host does
+-- (Connect, Rescan, Forward, choosing it). Not kept across a plugin reload.
+local dismissed: { [string]: boolean } = {}
+-- Lookups of listening ports in flight, by host.
+local finding: { [string]: Finding } = {}
+-- The page the panel shows of each long list, by host (its listeners) or ""
+-- (the forwards); 1-based. Reset by a plugin reload.
+local pages: { [string]: number } = {}
 
 ---------------------------------------------------------------------------
 -- Stored state
@@ -162,38 +186,131 @@ local function state_path(kind: string, key: string): string
 	return STATE_DIR .. "/" .. kind .. "/" .. hash_key(key) .. ".json"
 end
 
-local function read_json(path: string): any
-	local ok, text = pcall(tern.fs.read, path, 65536)
-	if not ok or type(text) ~= "string" then
-		return nil
+-- Tern 1.0.8 writes and removes files off-thread: the call returns at once
+-- and the file changes when it settles (earlier Tern did it synchronously
+-- and returned nothing). Each path takes its changes one at a time, in
+-- order, and until they settle this VM reads back the last one it asked for:
+-- a record just saved is listed, one just removed is gone, and a queued
+-- change is never overwritten by, or raced with, the next. Other windows see
+-- the file once it settles.
+type FileChange = { text: string?, done: ((err: string?) -> ())? }
+local file_queue: { [string]: { FileChange } } = {}
+
+-- Calls cb once what a file call began has settled, with its error if any.
+local function settled(started: any, cb: (err: string?) -> ())
+	local kind = typeof(started)
+	if kind ~= "table" and kind ~= "userdata" then
+		cb(nil)
+		return
 	end
-	local dok, value = pcall(tern.json.decode, text)
-	if dok then
+	started:next(function(_res: any, err: string?)
+		cb(err)
+	end)
+end
+
+local function apply_change(path: string)
+	local queue = file_queue[path]
+	local change = queue[1]
+	local function finish(err: string?)
+		table.remove(queue, 1)
+		if #queue == 0 then
+			file_queue[path] = nil
+		else
+			apply_change(path)
+		end
+		if err then
+			tern.log.warn("ports: couldn't update " .. path, err)
+		end
+		if change.done then
+			change.done(err)
+		end
+	end
+	local ok, started: any = pcall(function(): any
+		if change.text then
+			return tern.fs.write(path, change.text)
+		end
+		return if tern.fs.exists(path) then tern.fs.remove(path) else nil
+	end)
+	if not ok then
+		finish(tostring(started))
+		return
+	end
+	settled(started, finish)
+end
+
+-- Writes text to path, or removes it when text is nil; done runs once settled.
+local function change_file(path: string, text: string?, done: ((err: string?) -> ())?)
+	local change: FileChange = { text = text, done = done }
+	local queue = file_queue[path]
+	if queue then
+		table.insert(queue, change)
+		return
+	end
+	file_queue[path] = { change }
+	apply_change(path)
+end
+
+local function file_exists(path: string): boolean
+	local queue = file_queue[path]
+	if queue then
+		return queue[#queue].text ~= nil
+	end
+	local ok, exists = pcall(tern.fs.exists, path)
+	return ok and exists == true
+end
+
+local function decode(text: string): any
+	local ok, value = pcall(tern.json.decode, text)
+	if ok then
 		return value
 	end
 	return nil
 end
 
-local function write_json(path: string, value: any)
+local function read_json(path: string): any
+	local queue = file_queue[path]
+	if queue then
+		local text = queue[#queue].text
+		return if text then decode(text) else nil
+	end
+	local ok, text = pcall(tern.fs.read, path, 65536)
+	if not ok or type(text) ~= "string" then
+		return nil
+	end
+	return decode(text)
+end
+
+local function write_json(path: string, value: any, done: ((err: string?) -> ())?)
 	prepare_state()
-	pcall(tern.fs.write, path, tern.json.encode(value))
+	change_file(path, tern.json.encode(value), done)
 end
 
 local function remove_state(kind: string, key: string)
-	pcall(tern.fs.remove, state_path(kind, key))
+	change_file(state_path(kind, key), nil, nil)
 end
 
 local function list_json(kind: string): { any }
 	prepare_state()
 	local dir = STATE_DIR .. "/" .. kind
 	local ok, names = pcall(tern.fs.list, dir)
-	if not ok or type(names) ~= "table" then
-		return {}
-	end
 	local out = {}
-	for _, name in names do
-		if string.sub(name, -5) == ".json" then
-			local v = read_json(dir .. "/" .. name)
+	local listed: { [string]: boolean } = {}
+	if ok and type(names) == "table" then
+		for _, name in names do
+			if string.sub(name, -5) == ".json" then
+				local path = dir .. "/" .. name
+				listed[path] = true
+				local v = read_json(path)
+				if v ~= nil then
+					table.insert(out, v)
+				end
+			end
+		end
+	end
+	-- Records changed here that the directory doesn't show yet.
+	for path in file_queue do
+		if string.sub(path, 1, #dir + 1) == dir .. "/" and not listed[path] then
+			local v = read_json(path)
 			if v ~= nil then
 				table.insert(out, v)
 			end
@@ -214,7 +331,7 @@ local function forwards(): { Forward }
 			table.insert(out, { host = f.host, lport = f.lport, rhost = rhost, rport = f.rport })
 		end
 	end
-	table.sort(out, function(a, b)
+	table.sort(out, function(a: Forward, b: Forward)
 		if a.host == b.host then
 			return a.lport < b.lport
 		end
@@ -262,13 +379,14 @@ local function stored_hosts(): { string }
 end
 
 local function recent_hosts(): { string }
-	local items = {}
+	type Recent = { host: string, at: number }
+	local items: { Recent } = {}
 	for _, v in list_json("recent") do
 		if type(v) == "table" and type(v.host) == "string" and ssh.valid_host(v.host) and type(v.at) == "number" then
 			table.insert(items, { host = v.host, at = v.at })
 		end
 	end
-	table.sort(items, function(a, b)
+	table.sort(items, function(a: Recent, b: Recent)
 		return a.at > b.at
 	end)
 	local out = {}
@@ -420,14 +538,23 @@ local function claim_connect(host: string, cb: (owned: boolean, token: string, c
 		end
 	end
 	local token = ME .. " " .. tostring(tern.now())
-	write_json(path, { host = host, by = token, at = tern.now() })
-	tern.timer(150, function(cx: WindowCx?)
-		local v = read_json(path)
-		if type(v) == "table" and v.by == token then
-			cb(true, token, cx :: WindowCx)
-		else
-			cb(false, "", cx :: WindowCx)
+	-- The settling wait starts once our claim is in the file, so the read
+	-- back sees every window's claim and the last writer wins.
+	write_json(path, { host = host, by = token, at = tern.now() }, function(err)
+		if err then
+			tern.timer(0, function(cx: WindowCx?)
+				cb(false, "", cx :: WindowCx)
+			end)
+			return
 		end
+		tern.timer(150, function(cx: WindowCx?)
+			local v = read_json(path)
+			if type(v) == "table" and v.by == token then
+				cb(true, token, cx :: WindowCx)
+			else
+				cb(false, "", cx :: WindowCx)
+			end
+		end)
 	end)
 end
 
@@ -438,20 +565,50 @@ local function release_connect(host: string, token: string)
 	end
 end
 
--- One-time copy of the old kv.json tables into the per-record files.
+-- One-time copy of the old kv.json tables into the per-record files. The old
+-- tables are cleared only after every record, then the marker, has settled in
+-- the files; a failed write leaves them for the next start.
 local function migrate_legacy()
 	prepare_state()
 	if not state_ready then
 		return
 	end
 	local marker = STATE_DIR .. "/.migrated"
-	local mok, migrated = pcall(tern.fs.exists, marker)
-	if mok and migrated then
+	if file_exists(marker) then
 		return
 	end
 	local function old(key: string): any
 		local ok, v = pcall(tern.kv.get, key)
 		return if ok then v else nil
+	end
+	-- One extra count is held until every record is queued.
+	local outstanding = 1
+	local failed = false
+	local function release(err: string?)
+		if err then
+			failed = true
+		end
+		outstanding -= 1
+		if outstanding > 0 or failed then
+			return
+		end
+		change_file(marker, "1", function(merr)
+			if merr then
+				return
+			end
+			for _, key in { "forwards", "hosts", "recent", "reconnect", "idle" } do
+				pcall(tern.kv.set, key, nil)
+			end
+		end)
+	end
+	-- Records already in the files (newer than the old tables) win.
+	local function put(kind: string, key: string, value: any)
+		local path = state_path(kind, key)
+		if file_exists(path) then
+			return
+		end
+		outstanding += 1
+		write_json(path, value, release)
 	end
 	local fwds = old("forwards")
 	if type(fwds) == "table" then
@@ -467,11 +624,7 @@ local function migrate_legacy()
 					rhost = if type(f.rhost) == "string" then f.rhost else "127.0.0.1",
 					rport = f.rport,
 				}
-				local path = state_path("forwards", key_of(ff))
-				local eok, exists = pcall(tern.fs.exists, path)
-				if not (eok and exists) then
-					write_json(path, ff)
-				end
+				put("forwards", key_of(ff), ff)
 			end
 		end
 	end
@@ -479,11 +632,7 @@ local function migrate_legacy()
 	if type(hosts) == "table" then
 		for _, h in hosts do
 			if type(h) == "string" and ssh.valid_host(h) then
-				local path = state_path("hosts", h)
-				local eok, exists = pcall(tern.fs.exists, path)
-				if not (eok and exists) then
-					write_json(path, { host = h })
-				end
+				put("hosts", h, { host = h })
 			end
 		end
 	end
@@ -492,11 +641,7 @@ local function migrate_legacy()
 		local now = tern.now()
 		for i, h in recent do
 			if type(h) == "string" and ssh.valid_host(h) then
-				local path = state_path("recent", h)
-				local eok, exists = pcall(tern.fs.exists, path)
-				if not (eok and exists) then
-					write_json(path, { host = h, at = now - i })
-				end
+				put("recent", h, { host = h, at = now - i })
 			end
 		end
 	end
@@ -504,17 +649,13 @@ local function migrate_legacy()
 	if type(old_retries) == "table" then
 		for host, r in old_retries do
 			if type(host) == "string" and type(r) == "table" and type(r.at) == "number" and type(r.tries) == "number" then
-				local path = state_path("retries", host)
-				local eok, exists = pcall(tern.fs.exists, path)
-				if not (eok and exists) then
-					write_json(path, {
-						host = host,
-						at = r.at,
-						tries = r.tries,
-						by = r.by,
-						stop = r.stop,
-					})
-				end
+				put("retries", host, {
+					host = host,
+					at = r.at,
+					tries = r.tries,
+					by = r.by,
+					stop = r.stop,
+				})
 			end
 		end
 	end
@@ -522,22 +663,12 @@ local function migrate_legacy()
 	if type(old_idles) == "table" then
 		for k, t in old_idles do
 			if type(k) == "string" and type(t) == "number" then
-				local path = state_path("idle", k)
-				local eok, exists = pcall(tern.fs.exists, path)
-				if not (eok and exists) then
-					write_json(path, { key = k, at = t })
-				end
+				put("idle", k, { key = k, at = t })
 			end
 		end
 	end
-	local wrote = pcall(tern.fs.write, marker, "1")
-	if wrote then
-		for _, key in { "forwards", "hosts", "recent", "reconnect", "idle" } do
-			pcall(tern.kv.set, key, nil)
-		end
-	end
+	release(nil)
 end
-
 
 -- A user's connection to host: tries start over, and wait secs while it runs.
 local function hold_retries(host: string, secs: number)
@@ -568,8 +699,11 @@ type Result = { status: number, stdout: string, stderr: string, timed_out: boole
 -- tern.process.run with a fresh cx always; a spawn failure (no ssh, no lsof)
 -- arrives as a failed result instead of raising in the caller.
 local function run(argv: { string }, timeout_ms: number, cb: (res: Result, cx: WindowCx) -> ())
-	local ok, err = pcall(tern.process.run, argv, { timeout_ms = timeout_ms }, function(res: ProcessResult, cx: WindowCx?)
-		cb(res, cx :: WindowCx)
+	local ok, err: any = pcall(function(): any
+		tern.process.run(argv, { timeout_ms = timeout_ms }, function(res: ProcessResult, cx: WindowCx?)
+			cb(res, cx :: WindowCx)
+		end)
+		return nil
 	end)
 	if not ok then
 		-- No cx to hand back synchronously: deliver on the next turn.
@@ -621,12 +755,21 @@ local function check(host: string, cb: (cx: WindowCx) -> ())
 		return
 	end
 	run(ssh.check(host), 5000, function(res, cx)
+		-- A host the user disconnected meanwhile: its master is on its way out.
+		if dismissed[host] then
+			cb(cx)
+			return
+		end
 		local pid = ssh.master_pid(res.stderr .. res.stdout)
 		if pid then
 			host_state[host] = { state = "up", pid = pid }
 		elseif not starting[host] then
+			-- A host Ports knows nothing of (no connection, no forward, no try)
+			-- isn't "down": nothing has been tried yet.
 			local prev = host_state[host]
-			host_state[host] = { state = "down", error = prev and prev.error }
+			if prev or carries(host) or table.find(stored_hosts(), host) then
+				host_state[host] = { state = "down", error = prev and prev.error }
+			end
 		end
 		cb(cx)
 	end)
@@ -634,8 +777,6 @@ end
 
 ---------------------------------------------------------------------------
 -- View
-
-local span = tern.ui.span
 
 local FWD_STATUS: { [string]: { text: string, dot: string } } = {
 	unknown = { text = "Checking", dot = "muted" },
@@ -665,8 +806,8 @@ local function status_of(f: Forward, idle: { [string]: number }): ({ text: strin
 	return FWD_STATUS[s], fwd_error[k]
 end
 
-local function forward_of(host: string, rhost: string, rport: number, list: { Forward }?): Forward?
-	for _, f in (list or forwards()) do
+local function forward_of(host: string, rhost: string, rport: number): Forward?
+	for _, f in forwards() do
 		if f.host == host and f.rhost == rhost and f.rport == rport then
 			return f
 		end
@@ -674,156 +815,115 @@ local function forward_of(host: string, rhost: string, rport: number, list: { Fo
 	return nil
 end
 
-local function button(text: string, act: string, props: { [string]: any }?): Node
-	local p: { [string]: any } = props or {}
-	p.actions = { click = act }
-	return tern.ui.button(text, p)
-end
-
-local function head_row(left: Node, right: { Node }): Node
-	return tern.ui.node("row", { justify = "between", align = "center" }, {
-		left,
-		tern.ui.node("buttons", nil, right),
-	})
-end
-
-local function forwards_table(list: { Forward }, idle: { [string]: number }?): Node
-	local rows = {}
-	idle = idle or idles()
-	for _, f in list do
-		local k = key_of(f)
+-- The forwards as the panel and the chrome draw them: one reading of the
+-- stored forwards and their statuses.
+local function forward_rows(): { panel.ForwardRow }
+	local idle = idles()
+	local out: { panel.ForwardRow } = {}
+	for _, f in forwards() do
 		local st, why = status_of(f, idle)
-		table.insert(rows, {
-			id = k,
-			title = why,
-			cells = {
-				span("localhost:" .. f.lport, "mono"),
-				span(remote_label(f), "mono"),
-				f.host,
-				{ text = st.text, dot = st.dot },
-				{ button = { text = "Open", act = "open:" .. f.lport, icon = "globe", variant = "quiet" } },
-				{ button = { text = "Stop", act = "stop:" .. k, icon = "stop", variant = "quiet" } },
-			},
+		local key = key_of(f)
+		local state = fwd_state[key]
+		table.insert(out, {
+			f = f,
+			key = key,
+			status = st.text,
+			dot = st.dot,
+			why = why,
+			bad = state == "down" or state == "conflict",
 		})
 	end
-	local t = tern.ui.table({
-		{ id = "local", head = "Local", mono = true },
-		{ id = "remote", head = "Remote", mono = true, grow = 1, truncate = "middle" },
-		{ id = "host", head = "Host", priority = -2 },
-		{ id = "status", head = "Status" },
-		{ id = "open", head = "", align = "end", priority = -1 },
-		{ id = "stop", head = "", align = "end" },
-	}, rows)
-	t.p = t.p or {}
-	;(t.p :: any).key = "forwards"
-	return t
+	return out
 end
 
-local function host_block(host: string, list: { Forward }, retry_map: { [string]: Retry }): Node
-	local st = host_state[host] or { state = "unknown" }
-	local meta, buttons
-	if st.state == "up" then
-		meta = span("  connected", "muted")
-		buttons = {
-			button("Rescan", "scan:" .. host, { icon = "search", variant = "quiet", size = "sm" }),
-			button("Disconnect", "disconnect:" .. host, { icon = "log-out", variant = "quiet", size = "sm" }),
-		}
-	elseif st.state == "connecting" then
-		meta = span("  connecting…", "muted")
-		buttons = { button("Connect", "connect:" .. host, { busy = true, size = "sm" }) }
-	elseif st.state == "down" then
-		local why = st.error or "not connected"
-		local r = retry_map[host]
-		if r and not r.stop then
-			local wait = r.at - os.time()
-			why ..= if wait > 0 then string.format(" · retrying in %d s", wait) else " · retrying"
-		end
-		meta = span("  " .. why, "error")
-		buttons = {
-			button("Connect", "connect:" .. host, { icon = "log-in", size = "sm" }),
-			button("In a terminal", "terminal:" .. host, { icon = "terminal", variant = "quiet", size = "sm" }),
-			button("Forget", "disconnect:" .. host, { icon = "x", variant = "quiet", size = "sm" }),
-		}
-	else
-		meta = span("  checking…", "muted")
-		buttons = {}
+-- The Tern session to host, if one is live.
+local function source_for(host: string): sessions.Source?
+	local p = pref
+	if p and p.host == host then
+		return p.src
 	end
-	local children = { head_row(tern.ui.text({ span(host, "strong"), meta }), buttons) }
+	for _, s in sources do
+		if s.host == host then
+			return s
+		end
+	end
+	return nil
+end
+
+local function host_row(host: string, session: boolean, r: Retry?, carried: boolean): panel.HostRow
+	local hs = host_state[host]
 	local scan = scans[host]
-	if st.state == "up" and scan then
-		if scan.error then
-			table.insert(children, tern.ui.text(span("Couldn't list listening ports: " .. scan.error, "error")))
-		elseif scan.ports then
-			local rows = {}
-			for _, l in scan.ports do
-				local f = forward_of(host, l.target, l.port, list)
-				table.insert(rows, {
-					id = host .. "|" .. l.port,
-					cells = {
-						span(tostring(l.port), "mono"),
-						span(table.concat(l.addrs, " "), "mono muted"),
-						l.process or "",
-						if f
-							-- Green (ports.css) and opens like a link: Tern's "Open links in" setting picks the browser.
-							then { button = { text = "localhost:" .. f.lport, act = "open:" .. f.lport, icon = "globe" } }
-							else { button = { text = "Forward", act = "fwd:" .. host .. "|" .. l.target .. "|" .. l.port, icon = "swap", variant = "quiet" } },
-					},
-				})
+	local hidden = dismissed[host] == true
+	local state = if hs then hs.state else "unknown"
+	local row: panel.HostRow = { host = host, state = state }
+	if session then
+		row.session = true
+	end
+	if finding[host] and not hidden then
+		row.loading = true
+	end
+	-- Ports found over a Tern session show while that session lives, whatever
+	-- ssh says; an ssh scan only counts while ssh is connected.
+	local native = false
+	if scan and not hidden then
+		if scan.native then
+			if source_for(host) then
+				row.native = true
+				native = true
+				row.ports = scan.ports
+				row.scanError = scan.error
 			end
-			local t = tern.ui.table({
-				{ id = "port", head = "Port", align = "end", mono = true },
-				-- Program grows too: "Listening on" hides first when narrow, and with no growing column left
-				-- the table would shrink to its content instead of filling the pane.
-				{ id = "addr", head = "Listening on", mono = true, grow = 2, truncate = "end", priority = -1 },
-				{ id = "proc", head = "Program", align = "center", grow = 1 },
-				{ id = "act", head = "", align = "center" },
-			}, rows, { empty = "Nothing listens on TCP there" })
-			t.p = t.p or {}
-			;(t.p :: any).key = "scan:" .. host
-			;(t.p :: any).role = "ports.listening"
-			table.insert(children, t)
+		elseif state == "up" then
+			row.ports = scan.ports
+			row.scanError = scan.error
 		end
 	end
-	-- 10px between the host's head row and its ports.
-	return tern.ui.node("col", { key = "host:" .. host, gap = "md" }, children)
+	-- ssh's own error shows even next to native ports (forwarding needs ssh);
+	-- "not connected" only where the connection is the host's whole story
+	-- and was lost, never for a host nothing was tried on.
+	if state == "down" and not hidden then
+		local err = hs and hs.error
+		if err then
+			row.error = err
+		elseif not native and (carried or r ~= nil) then
+			row.error = "not connected"
+		end
+		if row.error and r and not r.stop then
+			local wait = r.at - os.time()
+			row.retry = if wait > 0 then string.format("retrying in %d s", wait) else "retrying"
+		end
+	end
+	return row
 end
 
-local function view(): Node
-	local list = forwards()
-	local hosts = all_hosts()
-	local idle = idles()
-	local retry_map = retries()
-	local up = 0
-	for _, f in list do
-		if fwd_state[key_of(f)] == "up" then
-			up += 1
+-- What the panel shows: the forwards, the stored hosts and, first, the
+-- preferred Tern session's host even when nothing is known of it yet.
+local function build_model(): panel.Model
+	local rows = forward_rows()
+	local hosts = stored_hosts()
+	local carried: { [string]: boolean } = {}
+	for _, r in rows do
+		carried[r.f.host] = true
+		if not table.find(hosts, r.f.host) then
+			table.insert(hosts, r.f.host)
 		end
 	end
-	local meta = if #list == 0
-		then "no forwards"
-		else string.format("%d forwarded%s", #list, if up < #list then string.format(", %d up", up) else "")
-	local children: { Node } = {
-		head_row(tern.ui.text({ span(meta, "muted"), if VERSION then "  ·  ports " .. VERSION else "" }), {
-			button("Forward port…", "add", { icon = "plus", variant = "primary" }),
-			button("Refresh", "refresh", { icon = "repeat", variant = "quiet" }),
-		}),
-	}
-	if #list == 0 and #hosts == 0 then
-		table.insert(children, tern.ui.node("empty", {
-			icon = "swap",
-			title = "No ports forwarded",
-			text = "Forward a port on a host you reach with ssh to localhost here.",
-		}, { button("Forward port…", "add", { icon = "plus" }) }))
-		return tern.ui.node("col", { gap = "lg" }, children)
+	local p = pref
+	local order: { string } = {}
+	if p then
+		table.insert(order, p.host)
 	end
-	if #list > 0 then
-		table.insert(children, forwards_table(list, idle))
+	for _, h in hosts do
+		if not (p and h == p.host) then
+			table.insert(order, h)
+		end
 	end
-	for _, host in hosts do
-		table.insert(children, host_block(host, list, retry_map))
+	local schedule = retries()
+	local out: { panel.HostRow } = {}
+	for _, h in order do
+		table.insert(out, host_row(h, p ~= nil and p.host == h, schedule[h], carried[h] == true))
 	end
-	-- 16px between the head row, the forwards and each host.
-	return tern.ui.node("col", { gap = "lg" }, children)
+	return { version = VERSION, forwards = rows, hosts = out, sessionCount = #sources, pages = pages }
 end
 
 local function panels(cx: WindowCx): { number }
@@ -836,12 +936,34 @@ local function panels(cx: WindowCx): { number }
 	return out
 end
 
+-- Panels in the session the user is in: another session's panel is not
+-- somewhere to send them, nor to draw this session's hosts on.
+local function panels_here(cx: WindowCx): { number }
+	local tabs: { number } = {}
+	for _, s in cx.session:sessions() do
+		if s.current then
+			tabs = s.tabs
+		end
+	end
+	local out = {}
+	for _, pane in panels(cx) do
+		local tab = cx.session:tab_of(pane)
+		if tab and table.find(tabs, tab) then
+			table.insert(out, pane)
+		end
+	end
+	return out
+end
+
 local function render(cx: WindowCx)
-	local panes = panels(cx)
+	local panes = panels_here(cx)
 	if #panes > 0 then
-		local v = view()
+		local v = panel.view(build_model())
 		for _, pane in panes do
-			local ok, err = pcall(cx.canvas.set, cx.canvas, pane, { view = v })
+			local ok, err: any = pcall(function(): any
+				cx.canvas:set(pane, { view = v })
+				return nil
+			end)
 			if not ok then
 				tern.log.warn("ports: canvas update failed", err)
 			end
@@ -852,6 +974,32 @@ end
 
 ---------------------------------------------------------------------------
 -- Connections
+
+-- Removes host's control socket if there is one, then calls cb: with an
+-- error if it is still there, and with the fresh cx of the call that settled
+-- it (nil when the window is gone). tern.fs.remove is asynchronous since
+-- Tern 1.0.8 and was synchronous before, so nothing starts or goes on until
+-- it settles: a new master must not find the socket half removed, nor lose
+-- its own to the removal.
+local function remove_socket(host: string, cx: WindowCx, cb: (err: string?, cx: WindowCx?) -> ())
+	local sock = ssh.socket(host)
+	local ok, pending: any = pcall(function(): any
+		return if tern.fs.exists(sock) then tern.fs.remove(sock) else nil
+	end)
+	if not ok then
+		cb(tostring(pending), cx)
+		return
+	end
+	local kind = typeof(pending)
+	if kind ~= "table" and kind ~= "userdata" then
+		cb(nil, cx)
+		return
+	end
+	pending:next(function(_res: any, err: string?, cx2: WindowCx?)
+		-- A socket gone by now is as good as removed.
+		cb(if err and tern.fs.exists(sock) then err else nil, cx2)
+	end)
+end
 
 local function finish_start(host: string, ok: boolean, err: string?, cx: WindowCx)
 	note_try(host, ok, err)
@@ -933,42 +1081,54 @@ local function ensure_connected(host: string, cb: (ok: boolean, err: string?, cx
 				wait_master()
 				return
 			end
-			-- We own the try: no other window is starting/deleting this socket.
-			-- No master answered, so a socket file left there is stale and would
-			-- make the new master give up multiplexing.
-			local sock = ssh.socket(host)
-			if tern.fs.exists(sock) then
-				pcall(tern.fs.remove, sock)
-			end
-			run(ssh.master(host), 25000, function(res2, cx2)
-				if res2.status ~= 0 then
+			-- We own the try: no other window is starting or deleting this
+			-- socket. No master answered, so a socket file left there is stale
+			-- and would make the new master give up multiplexing.
+			remove_socket(host, cx1, function(rerr, cx2)
+				if not cx2 then
 					release_connect(host, token)
-					local err = if res2.timed_out then "timed out connecting" else ssh.error_line(res2.stderr)
+					host_state[host] = { state = "down" }
+					starting[host] = nil
+					return
+				end
+				if rerr then
+					release_connect(host, token)
+					local err = "couldn't remove the stale ssh socket: " .. rerr
 					host_state[host] = { state = "down", error = err }
 					render(cx2)
 					finish_start(host, false, err, cx2)
 					return
 				end
-				remember_host(host)
-				run(ssh.check(host), 5000, function(res3, cx3)
-					release_connect(host, token)
-					local pid3 = ssh.master_pid(res3.stderr .. res3.stdout)
-					if pid3 then
-						host_state[host] = { state = "up", pid = pid3 }
-						finish_start(host, true, nil, cx3)
-					else
-						local err = ssh.error_line(res3.stderr)
+				run(ssh.master(host), 25000, function(res2, cx3)
+					if res2.status ~= 0 then
+						release_connect(host, token)
+						local err = if res2.timed_out then "timed out connecting" else ssh.error_line(res2.stderr)
 						host_state[host] = { state = "down", error = err }
+						render(cx3)
 						finish_start(host, false, err, cx3)
+						return
 					end
-					render(cx3)
+					remember_host(host)
+					run(ssh.check(host), 5000, function(res3, cx4)
+						release_connect(host, token)
+						local pid3 = ssh.master_pid(res3.stderr .. res3.stdout)
+						if pid3 then
+							host_state[host] = { state = "up", pid = pid3 }
+							finish_start(host, true, nil, cx4)
+						else
+							local err = ssh.error_line(res3.stderr)
+							host_state[host] = { state = "down", error = err }
+							finish_start(host, false, err, cx4)
+						end
+						render(cx4)
+					end)
 				end)
 			end)
 		end)
 	end)
 end
 
-local forward_flow: (cx: WindowCx, host: string?) -> ()
+local forward_flow: (cx: WindowCx, host: string?, contextual: boolean) -> ()
 
 -- Opens a terminal on this machine where ssh can prompt, then polls until
 -- the host is connected and runs `after`. The terminal runs the master, or
@@ -979,7 +1139,18 @@ local forward_flow: (cx: WindowCx, host: string?) -> ()
 -- opens, the command goes to the clipboard.
 local function connect_in_terminal(cx: WindowCx, host: string, after: ((cx: WindowCx) -> ())?)
 	local command = if ssh.MULTIPLEX then ssh.master_shell(host) else ssh.probe_shell(host)
-	local ok, err = pcall(cx.hosts.terminal, cx.hosts, "local", { command = command })
+	-- Kept out of agent lists: it is a login, not an agent. Tern from before
+	-- `agent` rejects the option, hence the second try.
+	local ok, err: any = pcall(function(): any
+		cx.hosts:terminal("local", { command = command, agent = false })
+		return nil
+	end)
+	if not ok then
+		ok, err = pcall(function(): any
+			cx.hosts:terminal("local", { command = command })
+			return nil
+		end)
+	end
 	if not ok then
 		cx:copy(command)
 		cx:toast("error", "Couldn't open a local terminal", "Copied the ssh command: run it in a terminal on this machine. " .. tostring(err))
@@ -1001,6 +1172,10 @@ local function connect_in_terminal(cx: WindowCx, host: string, after: ((cx: Wind
 	end
 	local function poll()
 		tern.timer(2000, function(_tcx: WindowCx?)
+			-- Disconnected meanwhile: the wait is over.
+			if dismissed[host] then
+				return
+			end
 			local function retry(pcx: WindowCx, last_err: string?)
 				if tern.now() < deadline then
 					poll()
@@ -1036,20 +1211,36 @@ local function connect_in_terminal(cx: WindowCx, host: string, after: ((cx: Wind
 	poll()
 end
 
-local function connect_failed(cx: WindowCx, host: string, err: string?, after: ((cx: WindowCx) -> ())?)
+-- `choose`: also offers another host (a failed lookup for the user's own
+-- Tern session shouldn't leave a terminal login as the only way on).
+local function connect_failed(cx: WindowCx, host: string, err: string?, after: ((cx: WindowCx) -> ())?, choose: boolean?)
+	local items: { PickItem } = {
+		{
+			label = "Connect in a terminal",
+			detail = (err or "ssh failed") .. ": ssh can ask for a password, passphrase or host key there",
+			icon = "terminal",
+		},
+	}
+	if choose then
+		items[#items + 1] = {
+			label = "Choose host…",
+			detail = "Forward from a host other than " .. host,
+			icon = "server",
+			choose = true,
+		}
+	end
 	cx:pick({
 		placeholder = "Couldn't connect to " .. host,
 		icon = "warn",
 		action = "connect",
-		items = {
-			{
-				label = "Connect in a terminal",
-				detail = (err or "ssh failed") .. ": ssh can ask for a password, passphrase or host key there",
-				icon = "terminal",
-			},
-		},
+		items = items,
 	}):next(function(item, _err, cx2)
-		if item and cx2 then
+		if not item or not cx2 then
+			return
+		end
+		if item.choose then
+			forward_flow(cx2, nil, false)
+		else
 			connect_in_terminal(cx2, host, after)
 		end
 	end)
@@ -1063,7 +1254,8 @@ local function auto_reconnect(host: string, r: Retry?, after: (cx: WindowCx) -> 
 	set_retry(host, { at = os.time() + RETRY_S[math.min(tries, #RETRY_S)], tries = tries, by = ME })
 	tern.timer(CLAIM_SETTLE_MS, function(_cx: WindowCx?)
 		local claim = retries()[host]
-		if not claim or claim.by ~= ME or claim.tries ~= tries or starting[host] then
+		-- Gone meanwhile (disconnected, forwards stopped): nothing to restore.
+		if not claim or claim.by ~= ME or claim.tries ~= tries or starting[host] or dismissed[host] or not carries(host) then
 			return
 		end
 		ensure_connected(host, function(ok, _err, cx)
@@ -1263,6 +1455,7 @@ local function bind_failed(err: string?): boolean
 end
 
 local function add_forward(cx: WindowCx, host: string, rhost: string, rport: number, lport: number?)
+	dismissed[host] = nil
 	local existing = forward_of(host, rhost, rport)
 	if existing and (lport == nil or existing.lport == lport) then
 		cx:toast("info", string.format("Already forwarded at localhost:%d", existing.lport), host .. " " .. remote_label(existing))
@@ -1398,8 +1591,10 @@ local function close_host(host: string, cb: (cx: WindowCx) -> ())
 		end)
 		return
 	end
-	run(ssh.exit(host), 8000, function(_res, cx)
+	run(ssh.exit(host), 8000, function(_res, _cx)
 		forget_host(host)
+		-- The socket goes only under our claim and only when no master
+		-- answers: another window may have started one meanwhile.
 		claim_connect(host, function(owned, token, cx1)
 			if not owned then
 				cb(cx1)
@@ -1407,18 +1602,37 @@ local function close_host(host: string, cb: (cx: WindowCx) -> ())
 			end
 			run(ssh.check(host), 5000, function(res2, cx2)
 				local pid = ssh.master_pid(res2.stderr .. res2.stdout)
-				if not pid then
-					pcall(tern.fs.remove, ssh.socket(host))
+				local function done(cx3: WindowCx?)
+					release_connect(host, token)
+					if cx3 then
+						cb(cx3)
+					end
 				end
-				release_connect(host, token)
-				cb(cx2)
+				if pid then
+					done(cx2)
+					return
+				end
+				remove_socket(host, cx2, function(rerr, cx3)
+					if rerr then
+						tern.log.warn("ports: couldn't remove the ssh socket", rerr)
+					end
+					done(cx3)
+				end)
 			end)
 		end)
 	end)
 end
 
+-- Disconnects host from Ports only. It stays gone, even as the preferred
+-- session's header, until an explicit choice: lookups under way are dropped.
 local function disconnect(host: string)
+	dismissed[host] = true
+	finding[host] = nil
 	close_host(host, function(cx)
+		local p = pref
+		if p and p.host == host then
+			host_state[host] = { state = "down" }
+		end
 		cx:toast("success", "Disconnected " .. host)
 		render(cx)
 	end)
@@ -1538,11 +1752,16 @@ local scan_kind: { [string]: ssh.ScanKind } = {}
 -- Lists host's listening ports. Tries the scan that worked last (POSIX
 -- first); output without its marker means the shell didn't run it, so the
 -- other one (Windows' cmd or PowerShell) gets a turn.
-local function scan(host: string, cb: (cx: WindowCx) -> ())
+local function scan(host: string, cb: (cx: WindowCx) -> (), alive: (() -> boolean)?)
 	local first: ssh.ScanKind = scan_kind[host] or "posix"
 	local second: ssh.ScanKind = if first == "posix" then "windows" else "posix"
 	local function attempt(kind: ssh.ScanKind, first_error: string?)
 		run(ssh.scan(host, kind), 15000, function(res, cx)
+			-- A reading of a host dropped meanwhile belongs to no session.
+			if alive and not alive() then
+				cb(cx)
+				return
+			end
 			if ssh.scanned(res.stdout) then
 				scan_kind[host] = kind
 				scans[host] = { at = tern.now(), ports = ssh.parse_scan(res.stdout) }
@@ -1557,6 +1776,180 @@ local function scan(host: string, cb: (cx: WindowCx) -> ())
 		end)
 	end
 	attempt(first, nil)
+end
+
+---------------------------------------------------------------------------
+-- Sessions
+--
+-- The panel and Forward look at the Tern session the user is in: its host
+-- answers over Tern (the plugin's host half) without any ssh login, and
+-- ssh, which every forward needs anyway, covers hosts that can't.
+
+-- Reads the live sessions and which one is preferred; true when that is
+-- another host than before. Synchronous, so it can run before anything
+-- moves the focus the preferred session is read from.
+local function sync_session(cx: WindowCx): boolean
+	local list, preferred = sessions.attached(cx)
+	sources = list
+	local p = pref
+	if not preferred then
+		pref = nil
+		return p ~= nil
+	end
+	if p and p.src.host == preferred.host then
+		p.src = preferred
+		return false
+	end
+	pref = { src = preferred, host = preferred.host, resolved = false }
+	return true
+end
+
+-- Resolves the preferred session's host to the stored name of the same
+-- machine (see canonical), once per session.
+local function resolve_session(cx: WindowCx, cb: (cx: WindowCx) -> ())
+	local p = pref
+	if not p or p.resolved then
+		cb(cx)
+		return
+	end
+	local want: Pref = p
+	canonical(want.src.host, function(c, cx2)
+		if pref == want then
+			want.host = c
+			want.resolved = true
+		end
+		cb(cx2)
+	end)
+end
+
+local function follow_session(cx: WindowCx, cb: ((cx: WindowCx, changed: boolean) -> ())?)
+	local changed = sync_session(cx)
+	resolve_session(cx, function(cx2)
+		if cb then
+			cb(cx2, changed)
+		end
+	end)
+end
+
+-- Whether a lookup nobody asked for may start a connection to host: not one
+-- the user disconnected, one carrying forwards (auto_reconnect's schedule
+-- owns those), or one that already failed (a login needing a prompt would
+-- fail the same way; the user's Connect or choice tries again).
+local function may_connect(host: string): boolean
+	if dismissed[host] or carries(host) then
+		return false
+	end
+	local hs = host_state[host]
+	return not (hs and hs.state == "down" and hs.error)
+end
+
+-- Looks up host's listening ports for the panel and the pickers, then calls
+-- cb. A fresh reading is reused unless `force` (the user's lookups only
+-- reuse one that found ports). A Tern session to host (src) answers first,
+-- else ssh: its master if one runs, else, when `explicit` or may_connect
+-- allows, one started without prompts. A failure shows inline and no popup,
+-- no terminal and no forward come of it. Lookups of one host coalesce; an
+-- unrequested one never touches a host the user disconnected.
+local function discover(
+	cx: WindowCx,
+	host: string,
+	src: sessions.Source?,
+	force: boolean,
+	explicit: boolean,
+	cb: ((cx: WindowCx) -> ())?
+)
+	if dismissed[host] and not explicit then
+		if cb then
+			cb(cx)
+		end
+		return
+	end
+	local running = finding[host]
+	if running then
+		if explicit and not running.explicit then
+			-- The running lookup may give up on connecting; the user's gets its own turn.
+			table.insert(running.waiters, function(cx2: WindowCx)
+				discover(cx2, host, src, force, true, cb)
+			end)
+		elseif cb then
+			table.insert(running.waiters, cb)
+		end
+		return
+	end
+	local last = scans[host]
+	if not force and last and tern.now() - last.at < SCAN_EVERY_MS and (last.ports or not explicit) then
+		if cb then
+			cb(cx)
+		end
+		return
+	end
+	local job: Finding = { waiters = {}, explicit = explicit }
+	if cb then
+		table.insert(job.waiters, cb)
+	end
+	finding[host] = job
+	-- Dropped (disconnected meanwhile) lookups apply nothing, but still answer.
+	local function finish(cx2: WindowCx)
+		if finding[host] == job then
+			finding[host] = nil
+		end
+		render(cx2)
+		for _, w in job.waiters do
+			w(cx2)
+		end
+	end
+	local function unreachable(cx2: WindowCx)
+		local s = scans[host]
+		if s and s.native then
+			scans[host] = nil
+		end
+		finish(cx2)
+	end
+	local function through_ssh(cx2: WindowCx)
+		-- Dropped meanwhile (disconnected): no new connection for it.
+		if finding[host] ~= job then
+			finish(cx2)
+			return
+		end
+		local hs = host_state[host]
+		local up = hs ~= nil and hs.state == "up"
+		if not explicit and (dismissed[host] or not (up or may_connect(host))) then
+			unreachable(cx2)
+			return
+		end
+		ensure_connected(host, function(ok, _err, cx3)
+			if ok and dismissed[host] and not carries(host) then
+				-- Disconnected while connecting: that connection goes too.
+				close_host(host, function(cx4)
+					host_state[host] = { state = "down" }
+					finish(cx4)
+				end)
+			elseif finding[host] ~= job then
+				finish(cx3)
+			elseif ok then
+				scan(host, finish, function(): boolean
+					return finding[host] == job
+				end)
+			else
+				unreachable(cx3)
+			end
+		end)
+	end
+	render(cx)
+	if not src then
+		through_ssh(cx)
+		return
+	end
+	sessions.read(cx, src, function(ports, cx2)
+		if finding[host] ~= job then
+			finish(cx2)
+		elseif ports then
+			scans[host] = { at = tern.now(), ports = ports, native = true }
+			finish(cx2)
+		else
+			through_ssh(cx2)
+		end
+	end)
 end
 
 -- Stops forwards whose remote port nothing has listened on for IDLE_STOP_S,
@@ -1634,6 +2027,7 @@ local function reconcile(opts: { scan: boolean, force: boolean? })
 	if opts.scan then
 		hosts = all_hosts()
 	else
+		-- A reading nobody looks at covers the hosts carrying forwards only.
 		hosts = {}
 		local seen: { [string]: boolean } = {}
 		for _, f in forwards() do
@@ -1643,7 +2037,15 @@ local function reconcile(opts: { scan: boolean, force: boolean? })
 			end
 		end
 	end
-	local pending = #hosts + 1
+	-- The preferred session's host is looked at while a panel is open, even
+	-- when Ports stores nothing of it.
+	local p = pref
+	local session_host: string? = if opts.scan and p and not dismissed[p.host] then p.host else nil
+	local watch = table.clone(hosts)
+	if session_host and not table.find(watch, session_host) then
+		table.insert(watch, session_host)
+	end
+	local pending = #watch + 1
 
 	local function apply(cx: WindowCx)
 		reconciling = false
@@ -1755,7 +2157,7 @@ local function reconcile(opts: { scan: boolean, force: boolean? })
 			local due = not (r and (r.stop or os.time() < r.at))
 			if due and forwarding[host] == false and hs and hs.state == "down" and not starting[host] and not merging[host] then
 				auto_reconnect(host, r, function(rcx)
-					reconcile({ scan = #panels(rcx) > 0 })
+					reconcile({ scan = #panels_here(rcx) > 0 })
 				end)
 			end
 		end
@@ -1770,15 +2172,27 @@ local function reconcile(opts: { scan: boolean, force: boolean? })
 	end
 
 	refresh_local(done)
-	for _, host in hosts do
+	for _, host in watch do
 		if starting[host] then
 			pending -= 1
 		else
 			check(host, function(cx)
 				local hs = host_state[host]
 				local last = scans[host]
-				if (opts.scan or carries(host)) and hs and hs.state == "up" and (opts.force or not last or tern.now() - last.at >= SCAN_EVERY_MS) then
-					scan(host, done)
+				if host == session_host then
+					-- Not waited for: connecting may take a while, and the
+					-- other hosts' readings and restores must not. The session
+					-- is read again: it may have moved, or the host been
+					-- disconnected, while check ran.
+					local cur = pref
+					if cur and cur.host == host and not dismissed[host] then
+						discover(cx, host, cur.src, opts.force == true, false, nil)
+					end
+					done(cx)
+				elseif (opts.scan or carries(host)) and hs and hs.state == "up" and (opts.force or not last or tern.now() - last.at >= SCAN_EVERY_MS) then
+					scan(host, done, function(): boolean
+						return not dismissed[host]
+					end)
 				else
 					done(cx)
 				end
@@ -1837,7 +2251,8 @@ local function ssh_config_hosts(): { string }
 end
 
 local function pick_host(cx: WindowCx, cb: (host: string, cx: WindowCx) -> ())
-	local items = {}
+	sync_session(cx)
+	local items: { PickItem } = {}
 	local seen: { [string]: boolean } = {}
 	local stored = all_hosts()
 	local function add(host: string, group: string, detail: string?, icon: string)
@@ -1849,14 +2264,22 @@ local function pick_host(cx: WindowCx, cb: (host: string, cx: WindowCx) -> ())
 		local alias = alias_of(host, stored)
 		local hs = host_state[alias or host]
 		local up = hs ~= nil and hs.state == "up"
-		table.insert(items, {
+		items[#items + 1] = {
 			label = host,
 			detail = if alias then "same machine as " .. alias .. (if up then ", connected" else "") elseif up then "connected" else detail,
 			group = group,
 			icon = icon,
 			host = host,
 			current = up,
-		})
+		}
+	end
+	-- The session the user is in first, then the other live ones.
+	local p = pref
+	if p then
+		add(p.src.host, "Tern sessions", "Tern session", "server")
+	end
+	for _, s in sources do
+		add(s.host, "Tern sessions", "Tern session", "server")
 	end
 	for _, h in recent_hosts() do
 		add(h, "Recent", nil, "history")
@@ -1872,7 +2295,7 @@ local function pick_host(cx: WindowCx, cb: (host: string, cx: WindowCx) -> ())
 	for _, h in ssh_config_hosts() do
 		add(h, "~/.ssh/config", nil, "server")
 	end
-	table.insert(items, { label = "Another host…", detail = "user@host, an ssh alias or ssh://user@host:port", icon = "plus", other = true })
+	items[#items + 1] = { label = "Another host…", detail = "user@host, an ssh alias or ssh://user@host:port", icon = "plus", other = true }
 	cx:pick({ items = items, placeholder = "Forward a port from which host?", icon = "swap", action = "choose" })
 		:next(function(item, _err, cx2)
 			if not item or not cx2 then
@@ -1896,32 +2319,53 @@ local function pick_host(cx: WindowCx, cb: (host: string, cx: WindowCx) -> ())
 		end)
 end
 
-local function pick_port(cx: WindowCx, host: string)
-	local items = {}
+-- `contextual`: the host was chosen for the user (their Tern session), so
+-- the picker offers another one.
+local function pick_port(cx: WindowCx, host: string, contextual: boolean)
+	local items: { PickItem } = {}
 	local s = scans[host]
-	local list = forwards()
-	for _, l in (s and s.ports) or {} do
-		local f = forward_of(host, l.target, l.port, list)
-		if not f then
-			table.insert(items, {
+	-- What host already forwards, read once: by remote address and port.
+	local held: { [string]: boolean } = {}
+	for _, f in forwards() do
+		if f.host == host then
+			held[f.rhost .. "|" .. f.rport] = true
+		end
+	end
+	local listeners: { Listener } = if s and s.ports then s.ports else {}
+	for _, l in listeners do
+		if not held[l.target .. "|" .. l.port] then
+			items[#items + 1] = {
 				label = tostring(l.port),
 				detail = (l.process or "") .. "  " .. table.concat(l.addrs, " "),
 				group = "Listening on " .. host,
 				icon = "plug",
 				listener = l,
-			})
+			}
 		end
 	end
-	table.insert(items, {
+	items[#items + 1] = {
 		label = "Another port…",
 		detail = "8080, local:remote (3000:8080) or [local:]host:port (5432:db:5432)",
 		group = if s and s.error then "Couldn't list ports: " .. s.error else "Other",
 		icon = "pen",
 		other = true,
-	})
+	}
+	if contextual then
+		items[#items + 1] = {
+			label = "Choose host…",
+			detail = "Forward from a host other than " .. host,
+			group = "Other",
+			icon = "server",
+			choose = true,
+		}
+	end
 	cx:pick({ items = items, placeholder = "Forward which port on " .. host .. "?", icon = "swap", action = "forward" })
 		:next(function(item, _err, cx2)
 			if not item or not cx2 then
+				return
+			end
+			if item.choose then
+				forward_flow(cx2, nil, false)
 				return
 			end
 			if not item.other then
@@ -1943,44 +2387,61 @@ local function pick_port(cx: WindowCx, host: string)
 		end)
 end
 
-forward_flow = function(cx: WindowCx, host: string?)
+-- Picks a port to forward. Without a host: `contextual` goes straight to
+-- the Tern session's host, else (or without a session) the user picks one.
+-- Looking up the ports needs no ssh login when a Tern session answers; a
+-- host neither answers for offers connecting in a terminal.
+forward_flow = function(cx: WindowCx, host: string?, contextual: boolean)
 	if not host then
+		if contextual then
+			follow_session(cx, function(cx2)
+				local p = pref
+				if p then
+					forward_flow(cx2, p.host, true)
+				else
+					forward_flow(cx2, nil, false)
+				end
+			end)
+			return
+		end
 		pick_host(cx, function(h, cx2)
 			canonical(h, function(c, cx3)
 				if c ~= h then
 					cx3:toast("info", h .. " is " .. c, "Same machine: using that connection")
 				end
-				forward_flow(cx3, c)
+				forward_flow(cx3, c, false)
 			end)
 		end)
 		return
 	end
 	local h = host :: string
-	ensure_connected(h, function(ok, err, cx2)
-		if not ok then
-			connect_failed(cx2, h, err, function(cx3)
-				forward_flow(cx3, h)
-			end)
+	-- Picking a host is an explicit choice: it undoes a disconnect, may start
+	-- a connection, and reuses a reading still fresh.
+	dismissed[h] = nil
+	discover(cx, h, source_for(h), false, true, function(cx2)
+		local s = scans[h]
+		local hs = host_state[h]
+		if not (s and s.ports) and hs and hs.state == "down" then
+			connect_failed(cx2, h, hs.error, function(cx3)
+				forward_flow(cx3, h, contextual)
+			end, contextual)
 			return
 		end
-		render(cx2)
-		scan(h, function(cx3)
-			pick_port(cx3, h)
-		end)
+		pick_port(cx2, h, contextual)
 	end)
 end
 
 local function pick_forward(cx: WindowCx, placeholder: string, icon: string, cb: (f: Forward, cx: WindowCx) -> ())
-	local items = {}
+	local items: { PickItem } = {}
 	local idle = idles()
 	for _, f in forwards() do
 		local st = status_of(f, idle)
-		table.insert(items, {
+		items[#items + 1] = {
 			label = "localhost:" .. f.lport,
 			detail = f.host .. " " .. remote_label(f) .. " · " .. st.text,
 			icon = "swap",
 			fkey = key_of(f),
-		})
+		}
 	end
 	if #items == 0 then
 		cx:toast("info", "No ports are forwarded")
@@ -1998,15 +2459,19 @@ end
 -- Commands
 
 local function show(cx: WindowCx)
-	local panes = panels(cx)
-	if #panes > 0 then
-		cx.layout:focus(panes[1])
+	-- The session is read first: focusing a panel can move what the context
+	-- sees as current.
+	sync_session(cx)
+	local here = panels_here(cx)
+	if #here > 0 then
+		cx.layout:focus(here[1])
 	else
 		local pane, err = cx.canvas:open({
 			title = TITLE,
-			about = "Ports forwarded from ssh hosts to localhost. Forward port… adds one, Stop ends one, "
-				.. "Open shows it in the browser, Forward on a listening port forwards it.",
-			view = view(),
+			about = "Ports forwarded from ssh hosts to localhost, and the ports listening on the Tern session you are in. "
+				.. "Forward port… adds one, Choose host… another host, Stop ends one, Open shows it in the browser, "
+				.. "Copy URL copies its address, Forward on a listening port forwards it.",
+			view = panel.view(build_model()),
 			how = "beside",
 			ratio = 0.42,
 		})
@@ -2015,7 +2480,9 @@ local function show(cx: WindowCx)
 			return
 		end
 	end
-	reconcile({ scan = true, force = true })
+	resolve_session(cx, function(_cx2)
+		reconcile({ scan = true })
+	end)
 end
 
 -- cx:open follows the `link_target` setting (Settings › "Where web links
@@ -2064,7 +2531,7 @@ tern.command({
 	title = "Forward a port from an ssh host…",
 	icon = "swap",
 	run = function(cx: WindowCx)
-		forward_flow(cx, nil)
+		forward_flow(cx, nil, true)
 	end,
 })
 
@@ -2100,7 +2567,7 @@ tern.command({
 		return #all_hosts() > 0
 	end,
 	run = function(cx: WindowCx)
-		local items = {}
+		local items: { PickItem } = {}
 		local list = forwards()
 		for _, h in all_hosts() do
 			local n = 0
@@ -2109,7 +2576,7 @@ tern.command({
 					n += 1
 				end
 			end
-			table.insert(items, { label = h, detail = string.format("%d forward%s", n, if n == 1 then "" else "s"), icon = "server", host = h })
+			items[#items + 1] = { label = h, detail = string.format("%d forward%s", n, if n == 1 then "" else "s"), icon = "server", host = h }
 		end
 		cx:pick({ items = items, placeholder = "Disconnect which host? Its forwards stop.", icon = "log-out", action = "disconnect" })
 			:next(function(item, _err, _cx2)
@@ -2120,25 +2587,50 @@ tern.command({
 	end,
 })
 
-tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean?
-	local act, arg = string.match(ev.act, "^(%a+):?(.*)$")
+-- What a click in the panel, the status segment or the widget card asks.
+local function act_on(action: string, cx: WindowCx): boolean
+	local act, arg = string.match(action, "^(%a+):?(.*)$")
+	local target = arg :: string
 	if act == "add" then
-		forward_flow(cx, nil)
+		forward_flow(cx, nil, true)
+	elseif act == "choose" then
+		forward_flow(cx, nil, false)
+	elseif act == "port" then
+		if ssh.valid_host(target) then
+			forward_flow(cx, target, false)
+		end
 	elseif act == "refresh" then
-		reconcile({ scan = true, force = true })
+		-- A new reading only: it neither undoes a disconnect nor retries a
+		-- connection that failed or whose retries are scheduled.
+		follow_session(cx, function(_cx2)
+			reconcile({ scan = true, force = true })
+		end)
+	elseif act == "page" then
+		local key, n = string.match(target, "^(.*)|(%d+)$")
+		if key and n then
+			pages[key] = math.max(1, tonumber(n) :: number)
+			render(cx)
+		end
 	elseif act == "open" then
-		open_port(cx, tonumber(arg) :: number)
+		open_port(cx, tonumber(target) :: number)
+	elseif act == "copy" then
+		local url = "http://localhost:" .. target
+		cx:copy(url)
+		cx:toast("success", "Copied " .. url)
 	elseif act == "stop" then
-		stop_forward(arg :: string)
+		stop_forward(target)
 	elseif act == "fwd" then
-		local host, rhost, rport = string.match(arg :: string, "^([^|]+)|([^|]+)|(%d+)$")
+		local host, rhost, rport = string.match(target, "^([^|]+)|([^|]+)|(%d+)$")
 		if host then
 			add_forward(cx, host, rhost :: string, tonumber(rport) :: number, nil)
 		end
 	elseif act == "scan" then
-		scan(arg :: string, render)
+		-- Rescan names the host: an explicit choice, it undoes a disconnect.
+		dismissed[target] = nil
+		discover(cx, target, source_for(target), true, true, nil)
 	elseif act == "connect" then
-		local host = arg :: string
+		local host = target
+		dismissed[host] = nil
 		hold_retries(host, 60)
 		ensure_connected(host, function(ok, err, cx2)
 			if ok then
@@ -2148,134 +2640,69 @@ tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean?
 			end
 		end)
 	elseif act == "terminal" then
-		connect_in_terminal(cx, arg :: string, nil)
+		dismissed[target] = nil
+		connect_in_terminal(cx, target, nil)
 	elseif act == "disconnect" then
-		disconnect(arg :: string)
+		disconnect(target)
 	else
 		return false
 	end
 	return true
-end)
-
--- What the status segment and the widget say about `list`: the one
--- forward's port or how many there are, and how many are down.
-local function summary(list: { Forward }): (string, number)
-	local bad = 0
-	for _, f in list do
-		local st = fwd_state[key_of(f)]
-		if st == "down" or st == "conflict" then
-			bad += 1
-		end
-	end
-	local text = if #list == 1 then "localhost:" .. list[1].lport else string.format("%d ports", #list)
-	if bad > 0 then
-		text ..= string.format(" · %d down", bad)
-	end
-	return text, bad
 end
 
-tern.chrome.status(function(_pane: StatusPaneInfo): { StatusSegment }?
-	local list = forwards()
-	if #list == 0 then
-		return nil
-	end
-	local text, bad = summary(list)
-	return { { text = text, icon = "swap", tone = if bad > 0 then "error" else "muted", command = SHOW } }
+tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean?
+	return act_on(ev.act, cx)
 end)
 
--- The widget bar's button (the user places it from palette › Edit widgets…):
--- it shows the same summary, a click opens the panel, and its card lists the
--- forwards with Open and Stop. Tern from before the widget bar has no
--- `tern.chrome.widget`; there the segment is all there is.
-local WIDGET = "ports"
--- All the rows a card keeps.
-local CARD_ROWS = 32
--- A forward's dot tone as a card row's tone.
-local CARD_TONE: { [string]: string } = {
-	muted = "muted",
-	success = "ok",
-	pending = "accent",
-	error = "error",
-	warning = "warn",
-}
+-- The status segment and the widget bar's button: they show the forwards'
+-- summary, open the panel, and act through act_on.
+chrome.install(SHOW, forward_rows, function(action: string, cx: WindowCx)
+	act_on(action, cx)
+end)
 
-if tern.chrome.widget then
-	tern.chrome.widget(WIDGET, {
-		name = TITLE,
-		description = "Ports forwarded from ssh hosts to localhost",
-		icon = "swap",
-		render = function(_pane: StatusPaneInfo?): WidgetView?
-			local list = forwards()
-			if #list == 0 then
-				return { text = TITLE, tone = "muted", title = "No ports forwarded", command = SHOW }
-			end
-			local text, bad = summary(list)
-			local idle = idles()
-			local rows: { WidgetCardRow } = {}
-			for _, f in list do
-				if #rows == CARD_ROWS then
-					break
-				end
-				local st = status_of(f, idle)
-				-- The row's id is the forward's key, so a click on its buttons
-				-- names the forward the row was drawn for. Tern leaves a row
-				-- whose id is over 64 characters out: a host name that long
-				-- loses its buttons here.
-				table.insert(rows, {
-					id = key_of(f),
-					-- The port first, the host after it, and no label: a card row
-					-- is about 270px wide with its two buttons, and a host name in
-					-- the label column squeezes the port until that is cut too. A
-					-- host name too long for the row is cut; the tone says how the
-					-- forward is.
-					text = string.format("localhost:%d · %s", f.lport, f.host),
-					tone = CARD_TONE[st.dot],
-					actions = { { id = "open", label = "Open" }, { id = "stop", label = "Stop" } },
-				})
-			end
-			return { text = text, tone = if bad > 0 then "error" else "muted", command = SHOW, card = rows }
-		end,
-	})
-
-	-- The card stays open after a click, so what it shows changes in place.
-	tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
-		if ev.widget ~= WIDGET then
-			return false
-		end
-		local f = find_forward(ev.row)
-		if f then
-			if ev.act == "open" then
-				open_port(cx, f.lport)
-			elseif ev.act == "stop" then
-				stop_forward(ev.row)
-				-- The forward is forgotten already; redraw the card now rather
-				-- than when ssh has answered.
-				tern.chrome.refresh()
-			end
-		end
-		return true
+-- Moving between sessions with a panel open: the panel follows the one the
+-- user is in.
+tern.on("focus", function(_ev: FocusEvent, cx: WindowCx)
+	if #panels_here(cx) == 0 then
+		return
+	end
+	follow_session(cx, function(cx2, changed)
+		-- A panel revisited is drawn at once, then read again.
+		render(cx2)
+		reconcile({ scan = true, force = changed })
 	end)
-end
+end)
 
 ---------------------------------------------------------------------------
 -- Ticking
 
 local function tick()
 	tern.timer(TICK_MS, function(cx: WindowCx?)
-		local open = cx ~= nil and #panels(cx :: WindowCx) > 0
-		if open or #forwards() > 0 then
-			reconcile({ scan = open })
+		if cx and #panels_here(cx :: WindowCx) > 0 then
+			follow_session(cx :: WindowCx, function(_cx2, changed)
+				reconcile({ scan = true, force = changed })
+			end)
+		elseif #forwards() > 0 then
+			reconcile({ scan = false })
 		end
 		tick()
 	end)
 end
 
--- First reading right after load (a reload runs no window_start), then every TICK_MS.
+-- First reading right after load (a reload runs no window_start), then every
+-- TICK_MS. A panel left open across a reload is drawn again from here, with
+-- the session read again.
 tern.timer(0, function(cx: WindowCx?)
 	migrate_legacy()
-	local wcx = cx :: WindowCx
-	if cx and (#panels(wcx) > 0 or #forwards() > 0) then
-		reconcile({ scan = #panels(wcx) > 0 })
+	if not cx then
+		return
+	end
+	if #panels_here(cx :: WindowCx) > 0 then
+		follow_session(cx :: WindowCx, function(_cx2)
+			reconcile({ scan = true })
+		end)
+	elseif #forwards() > 0 then
+		reconcile({ scan = false })
 	end
 end)
 tick()

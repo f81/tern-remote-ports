@@ -1,0 +1,38 @@
+# Two connected remotes with sessions. Focused on one of them, Ports uses
+# that one; from the local session neither is preferred, so Ports must not
+# pick one: "Choose host…" and the palette's Forward ask instead. The
+# reserved .invalid names cannot be real ssh aliases.
+ready
+session rename local-ports
+remote loopback can@devbox.invalid
+remote loopback can@spark.invalid
+remote wait
+
+# The remote in focus is the host, although another one is attached.
+plugins run plugin.ports.forward
+expect-node ".tn-pick input[placeholder*='port on can@spark.invalid']"
+picker esc
+
+session switch local-ports
+plugins run plugin.ports.show
+plugins expect "Forward port…"
+plugins expect "Choose host…"
+shot ports-ambiguous
+
+click "[data-role='ports.choose']"
+expect-node ".tn-pick input[placeholder*='which host']"
+picker esc
+
+plugins run plugin.ports.forward
+expect-node ".tn-pick input[placeholder*='which host']"
+picker esc
+
+# Once one of them is not connected it is skipped, and the other becomes the
+# sole connected remote with a session.
+remote state spark.invalid failed
+click "[data-role='ports.refresh']"
+plugins expect "from the Tern session"
+plugins run plugin.ports.forward
+expect-node ".tn-pick input[placeholder*='port on can@devbox.invalid']"
+picker esc
+shot ports-skipped

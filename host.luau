@@ -8,6 +8,12 @@
 -- Open asks the window that tapped it to open the port's address as a link
 -- clicked in this block: a browser block on a remote host loads the host's
 -- localhost through Tern's link, on iOS too, so nothing is forwarded.
+--
+-- It also answers the window half's one question, which TCP ports listen on
+-- this machine, so the panel can list a Tern remote's ports without ssh. The
+-- window sends nothing but the operation name: what runs is the same fixed
+-- scan the block runs (ssh.LOCAL_SCAN), and what goes back is the listeners
+-- it parsed, not its output.
 
 local ssh = require("./lib/ssh")
 
@@ -15,6 +21,8 @@ type Listener = ssh.Listener
 
 local ui = tern.ui
 local SCAN_EVERY_MS = 10000
+local OP = "listeners" -- Must match lib/sessions.luau.
+local SCAN_TIMEOUT_MS = 5000
 
 type State = {
 	ports: { Listener }?,
@@ -63,6 +71,30 @@ local function scan(state: State, cx: BlockCx)
 	end)
 end
 
+-- The window half's request: the fixed local scan, answered with the parsed
+-- listeners. Raises on iOS, which starts no processes: answered as failed.
+local function listeners(ev: HostMessage)
+	local ok, call = pcall(function(): Awaitable<ProcessResult>
+		local opts: ProcessOptions = { timeout_ms = SCAN_TIMEOUT_MS }
+		return tern.process.run(ssh.LOCAL_SCAN, opts)
+	end)
+	if not ok then
+		ev:reply({ ok = false })
+		return
+	end
+	call:next(function(res: ProcessResult?, err: string?)
+		if err or not res or res.timed_out or not ssh.scanned(res.stdout) then
+			ev:reply({ ok = false })
+			return
+		end
+		local ports: { { port: number, addrs: { string }, process: string? } } = {}
+		for _, l in ssh.parse_scan(res.stdout) do
+			table.insert(ports, { port = l.port, addrs = l.addrs, process = l.process })
+		end
+		ev:reply({ ok = true, ports = ports })
+	end)
+end
+
 local function tick(state: State, cx: BlockCx)
 	tern.timer(SCAN_EVERY_MS, function()
 		if running(cx.pane) then
@@ -96,27 +128,29 @@ local listening: BlockDef<State> = {
 		})
 		local children: { Node } = {
 			ui.node("row", { justify = "between", align = "center" }, {
-				ui.text({ ui.span(meta, "muted") }),
+				ui.text(ui.span(meta, "muted")),
 				ui.node("buttons", nil, { rescan }),
 			}),
 		}
 		if state.error then
-			table.insert(children, ui.text({ ui.span(state.error :: string, "error") }))
+			table.insert(children, ui.text(ui.span(state.error, "error")))
 		end
 		if state.ports then
-			local rows: { TableRow } = {}
+			local rows: { TableRow | { Cell } } = {}
+			local open: ButtonCell = { button = { text = "Open", act = "open", icon = "globe", variant = "quiet" } }
 			for _, l in state.ports :: { Listener } do
 				local url = url_of(l)
-				table.insert(rows, {
+				local row: TableRow = {
 					id = tostring(l.port),
 					title = url,
 					cells = {
 						ui.span(tostring(l.port), "mono"),
 						ui.span(table.concat(l.addrs, " "), "mono muted"),
 						l.process or "",
-						{ button = { text = "Open", act = "open", icon = "globe", variant = "quiet" } },
+						open,
 					},
-				})
+				}
+				rows[#rows + 1] = row
 			end
 			table.insert(children, ui.table({
 				{ id = "port", head = "Port", align = "end", mono = true },
@@ -145,3 +179,16 @@ local listening: BlockDef<State> = {
 }
 
 tern.block.define("listening", listening)
+
+-- An older Tern has no `message` hook: the plugin then only has its window
+-- half's own scan over ssh, and registering must not fail the host half.
+-- Other messages are none of this plugin's business: no answer from here.
+pcall(function()
+	tern.on("message", function(ev: HostMessage, _cx: EffectCx): any
+		local data: any = ev.data
+		if type(data) == "table" and data.op == OP then
+			listeners(ev)
+		end
+		return nil
+	end)
+end)

@@ -2,9 +2,9 @@
 
 ![Ports topology](https://i.ibb.co/YTRLsNcz/port-stream-topology.png)
 
-A Tern plugin that forwards localhost ports to ports on ssh hosts, like
-VS Code's Ports view: pick a host, pick a listening port, and it is on
-`localhost`.
+Forward a listening port from your Tern session or an SSH host to
+`localhost`. In a remote session, open **Show forwarded ports** and click
+**Forward** next to the port. There's no separate host selection step.
 
 ## Install
 
@@ -20,21 +20,26 @@ tern plugin link ~/Documents/tern-plugins/ports
 
 ## Use
 
+Ports uses the focused remote session. From a local session it uses the
+only connected remote with an open session, or asks you to choose if there
+are several. **Choose host…** always lets you switch to a different host,
+an SSH alias, or `user@host`.
+
 Palette commands:
 
-- **Forward a port from an ssh host…** — pick a host (recent, Tern remotes,
-  `~/.ssh/config`, or `user@host`), then a listening TCP port. **Another
-  port…** accepts `8080`, `3000:8080` (local:remote), or
+- **Forward a port from an ssh host…** — pick a listening TCP port.
+  **Another port…** accepts `8080`, `3000:8080` (local:remote), or
   `db.internal:5432` / `5432:db.internal:5432` (through the host).
-- **Show forwarded ports** — panel of forwards (Open / Stop), per-host
-  listening ports with Forward, Rescan, and Disconnect.
+- **Show forwarded ports** — open, copy, or stop forwards; browse
+  listening ports by host; refresh the list or disconnect SSH without
+  closing your Tern session.
 - **Stop forwarding a port…** / **Open a forwarded port in the browser…** /
   **Disconnect an ssh host from Ports…**
 
 Opening a port follows Tern's `link_target` (`Browser` or `Tern`).
 
 The **Ports** widget (palette › **Edit widgets…**) summarizes forwards;
-click opens the panel, hover lists Open / Stop. The same summary appears
+click opens the panel, hover offers Open / Copy / Stop by host. The same summary appears
 in the **Plugin segments** widget.
 
 Local port matches remote; ports below 1024 get 10000 added (80 → 10080).
@@ -56,8 +61,10 @@ plugins folder) while that host's session is shown. **Open** loads
   (no multiplexing); keys/agent required.
 - Duplicate host names that resolve to the same machine share one
   connection.
-- Listening ports are listed over SSH (`ss` / `lsof` / `netstat` on Unix;
-  `netstat`+`tasklist` on Windows).
+- With Ports also installed on the remote, the listener list travels over
+  the existing Tern session. Otherwise Ports tries SSH without prompting.
+  Actual desktop forwards always use OpenSSH, so TCP clients such as `curl`
+  and database tools can use them too.
 - Checks every 10 s; remotes with forwards are scanned every 30 s. A
   remote port with nothing listening for 5 minutes is stopped (not for
   through-host targets like `db.internal:5432`).
@@ -80,7 +87,8 @@ or `git pull` in a linked checkout.
 
 ## Requirements
 
-- OpenSSH 7.7+ (for `ssh://` and `-O forward`).
+- Tern 1.0.8 or later. For desktop forwarding, OpenSSH 7.7+ (for `ssh://`
+  and `-O forward`).
 - Local: `ss` or `lsof` on Linux; `lsof` on macOS; built-in
   `netstat`/`tasklist`/`taskkill` on Windows.
 - Remote (to list ports): `ss`, `lsof`, or `netstat` on Unix; nothing

@@ -1,12 +1,11 @@
 schema = 1
 id = "ports"
 name = "Ports"
-version = "0.1.4"
-description = "Forward ports from ssh hosts to localhost: pick a listening port, open it, stop it, from the palette, a panel and the status line."
+version = "0.2.0"
+description = "Find listening ports in a Tern session or on an SSH host and forward them to localhost. Open, copy or stop forwards from the panel or status line."
 icon = "swap"
-# The window half makes the forwards with ssh on this machine, which it runs
-# on. The host half runs wherever the panes do and lists that machine's
-# listening ports in a block, for windows that can't run ssh (iOS).
+# The window forwards with local SSH. The host lists listeners for the
+# window and for the Listening ports block, including on iOS.
 window = "window.luau"
 host = "host.luau"
 

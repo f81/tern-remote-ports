@@ -1,0 +1,20 @@
+# No remote session: the panel has no host to pick for you, "Forward port…"
+# goes to the host picker, and "Choose host…" opens the same picker.
+ready
+plugins run plugin.ports.show
+plugins expect "No ports forwarded"
+plugins expect "Forward port…"
+plugins expect "Choose host…"
+plugins expect "Refresh"
+shot ports-local
+
+# The explicit alternative stays reachable from the panel.
+click "[data-role='ports.choose']"
+expect-node ".tn-pick input[placeholder*='which host']"
+picker esc
+
+# So does the palette command, which with no session opens the same picker.
+plugins run plugin.ports.forward
+expect-node ".tn-pick input[placeholder*='which host']"
+picker esc
+shot ports-local-closed

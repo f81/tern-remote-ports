@@ -1,0 +1,43 @@
+# One connected remote with a session, seen from it: Ports picks it without a
+# click on Connect. Tern's in-process loopback stands in for the remote, so
+# the result does not depend on ssh; the Tern session's host comes from the
+# in-process host hook this plugin reads.
+# The local session is renamed so it can be switched back to by name. The
+# host names end in .invalid, a DNS suffix reserved to never resolve, so they
+# cannot be real ssh aliases.
+ready
+session rename local-ports
+remote loopback can@devbox.invalid
+remote wait
+plugins run plugin.ports.show
+plugins expect "from the Tern session"
+plugins expect "devbox.invalid"
+plugins expect "Choose host…"
+shot ports-session
+
+# Forward starts at that host's ports, not at a host picker; "Refresh"
+# rediscovers them and leaves the preferred host as it was.
+click "[data-role='ports.refresh']"
+plugins expect "from the Tern session"
+plugins run plugin.ports.forward
+expect-node ".tn-pick input[placeholder*='port on can@devbox.invalid']"
+picker esc
+
+# From the local session, a sole connected remote is still the preferred one.
+# The panel shows it first, so the session has switched before Forward asks.
+session switch local-ports
+plugins run plugin.ports.show
+plugins expect "from the Tern session"
+plugins expect "devbox.invalid"
+shot ports-session-local
+
+# Forward opens the port picker, not the host picker.
+plugins run plugin.ports.forward
+expect-node ".tn-pick input[placeholder*='port on can@devbox.invalid']"
+
+# Its "Choose host…" entry is a distinct step: it replaces the port picker with
+# the host picker, which the port picker's placeholder cannot match.
+type "Choose host"
+picker enter
+expect-node ".tn-pick input[placeholder*='which host']"
+picker esc
